@@ -1,21 +1,13 @@
 go 1.26.0
 
-// One workspace for the three modules in this repository. This keeps local
+// One workspace for the two modules in this repository. This keeps local
 // development on a single, consistent module graph without merging the
-// modules: `av` and `gui/go` stay separate so the engine/CLI do not inherit
-// the WebRTC and godash/protobuf tooling dependencies.
+// modules: `av` stays separate so the engine/CLI do not inherit the WebRTC
+// dependencies.
 //
 // Directory patterns like ./... still stop at module boundaries, so run
-// per-module commands (or pass ./av/... ./gui/go/... explicitly) when needed.
+// per-module commands (or pass ./av/... explicitly) when needed.
 use (
 	.
 	./av
-	./gui/go
 )
-
-// The GUI's license tooling (google/go-licenses -> cloud.google.com/go/iam)
-// still requires the pre-split genproto monolith, which collides with the
-// split googleapis/api and googleapis/rpc modules that livekit/cel-go use once
-// all three modules share one graph. Pin a post-split monolith in the
-// workspace only; the individual modules are unaffected.
-replace google.golang.org/genproto => google.golang.org/genproto v0.0.0-20240528184218-531527333157

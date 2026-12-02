@@ -5,7 +5,9 @@ Guidance for agents working in this repository.
 ## What this is
 
 A Go implementation of the **Concord Protocol** (CORD-01..08) over Nostr: a
-reusable core "engine" that the CLI and GUI both build on.
+reusable core "engine" that the CLI, GUI, and bots build on. The Flutter GUI
+lives in the sibling [`../nosuta`](../nosuta) repository; this repository holds
+the engine, the CLI, the SFU token broker, and the AV bot.
 
 Module: `github.com/nosuta/concord-go` · Toolchain: Go 1.26.
 
@@ -29,9 +31,9 @@ Module: `github.com/nosuta/concord-go` · Toolchain: Go 1.26.
 ## Repository layout
 
 ```
-go.work         Go workspace tying the three modules (., av, gui/go) into one
-                module graph for local development; ./... still stops at
-                module boundaries
+go.work         Go workspace tying the two modules (., av) into one module
+                graph for local development; ./... still stops at module
+                boundaries
 pkg/            ckdf, giftwrap, stream, community, invite, rekey, store,
                 ephemeral, communitylist, pins, voice, wire  (low-level, reusable)
                 (relay pooling is part of the fork's core `nostr` package;
@@ -39,7 +41,7 @@ pkg/            ckdf, giftwrap, stream, community, invite, rekey, store,
                  github.com/nosuta/nostr/nipb0/blossom)
 pkg/store/      Store interface, MemStore, PutNew/IDs, Syncer, storetest suite
 pkg/store/sqlitestore/  pure-Go SQLite implementation (modernc, no CGO)
-pkg/wire/       wire-format helpers (public: the GUI and bots import them)
+pkg/wire/       wire-format helpers (public: frontends and bots import them)
 client/         engine facade: Client, event bus, Session, and the warm-open
                 caches (persisted fold snapshot, opened rumors, latest watermark)
 cmd/concord-cli/  thin CLI (see cmd/concord-cli/README.md)
@@ -47,11 +49,6 @@ cmd/concord-broker/  blind CORD-07 SFU token broker (HTTP service)
 av/             separate Go module (github.com/nosuta/concord-go/av): headless
                 CORD-07 bot (bot pkg + cmd/concord-av-bot) using LiveKit/pion;
                 build/test it with `cd av && go build ./... && go test ./...`
-gui/            separate Flutter + godash module (Phase 13): thin Dart UI over
-                client.Client via RPC; widget tests in gui/test, real-engine E2E
-                integration tests in gui/integration_test (headless Web
-                `web-server` device only — see gui/README.md). The Go side is
-                the `gui/go` module.
 ```
 
 ## Dependencies
@@ -69,30 +66,20 @@ gui/            separate Flutter + godash module (Phase 13): thin Dart UI over
   both are in the fork for the same reason. Because the
   fork rewrites its own imports, merging upstream `fiatjaf.com/nostr`
   requires re-running the import rewrite (see the fork's history).
-- **Go workspace.** `go.work` at the root covers the root, `av` and `gui/go`
-  modules so local development resolves one consistent module graph (e.g.
-  `go build ./... ./av/... ./gui/go/...`). It holds a workspace-only
-  `replace` pinning a post-split `google.golang.org/genproto`: the GUI license
-  tooling and LiveKit's cel-go dependency would otherwise resolve the same
-  packages from the monolith and the split modules. The module `go.mod` files
-  stay independent — run `go mod tidy` per module, and keep `go.work.sum`
-  committed with `go.work`.
-- Sibling checkouts for the GUI. `gui/go/go.mod` replace-references `../godash`,
-  so a full GUI build needs that checkout present next to this repository.
-  `github.com/nosuta/go-wasmsqlite` is a published module used as-is (currently
+- **Go workspace.** `go.work` at the root covers the root and `av` modules so
+  local development resolves one consistent module graph (e.g.
+  `go build ./... ./av/...`). The module `go.mod` files stay independent — run
+  `go mod tidy` per module, and keep `go.work.sum` committed with `go.work`.
+- `github.com/nosuta/go-wasmsqlite` is a published module used as-is (currently
   v0.5.1: it initializes the SQLite JS module once per Worker, which the Web
   open retry depends on); its checkout is only needed to change the driver.
-  They are separate repositories with their own commits — change
-  them there, not as a side effect of a concord commit (e.g. the OPFS
-  `unlock-asap` support lives in `../go-wasmsqlite`).
-- `modernc.org/sqlite` is the native (CLI/GUI-native) driver and is pure Go:
-  keep it CGO-free and do not add C-based SQLite drivers. On Web the frontend
-  provides the driver (`godash` → `go-wasmsqlite`, OPFS): see
-  `pkg/store/sqlitestore/driver_js.go` and `gui/go/rpc/open_js.go`.
+  Change it in that repository, not as a side effect of a concord commit (the
+  OPFS `unlock-asap` support lives in `../go-wasmsqlite`).
+- `modernc.org/sqlite` is the native (CLI) driver and is pure Go: keep it
+  CGO-free and do not add C-based SQLite drivers. On Web the frontend provides
+  the driver: see `pkg/store/sqlitestore/driver_js.go`.
 - Adding a dependency: edit `go.mod`/`go.sum` via `go get`/`go mod tidy`, and
   confirm the build still works offline if the module cache already has it.
-  After changing `gui/proto/*.proto`, regenerate the (gitignored) Go + Dart
-  bindings with `godash proto` before building the GUI.
 
 ## Verify before finishing
 
@@ -104,50 +91,10 @@ go build ./...
 go vet ./...
 go test -race ./...   # or: go test -race -count=1 ./...  to bypass cache
 cd av && go build ./... && go vet ./... && go test ./...       # separate module
-cd gui/go && go build ./... && go vet ./... && go test ./...   # GUI Go module
 
 # or, from the workspace root (./... alone does not cross module boundaries):
-go build ./... ./av/... ./gui/go/... && go vet ./... ./av/... ./gui/go/...
+go build ./... ./av/... && go vet ./... ./av/...
 ```
-
-For the GUI Dart side, `cd gui && flutter analyze && flutter test` (requires
-Flutter and, after proto changes, `godash proto` first). The Go GUI module is
-part of the verification above.
-
-## GUI integration tests (headless)
-
-The real-engine E2E test (`gui/integration_test/offline_smoke_test.dart`) boots
-the app through the godash bridge and drives the offline flow. Runs are
-**headless** and **must use the Web `web-server` device** — never `-d chrome`
-and never a desktop device. Flutter serves the app; ChromeDriver drives a
-headless Chrome against it and writes screenshots to `build/screenshots/`. The
-COOP/COEP headers are required for OPFS.
-
-```sh
-cd gui
-chromedriver --port=4444 &   # must be on $PATH
-flutter drive \
-  --driver=test_driver/integration_test.dart \
-  --target=integration_test/offline_smoke_test.dart \
-  -d web-server --browser-name=chrome --web-port=8080 \
-  --web-header=Cross-Origin-Opener-Policy=same-origin \
-  --web-header=Cross-Origin-Embedder-Policy=require-corp
-```
-
-> For `--release --wasm` (the production Web compiler), **omit the two
-> `--web-header` COOP/COEP flags**: the `--wasm` dev server already sends
-> `Cross-Origin-Embedder-Policy: credentialless` + `Cross-Origin-Opener-Policy:
-> same-origin` (enough for OPFS and the SharedArrayBuffer ring). Passing a second
-> COEP header makes the response invalid and the browser blocks sub-resources
-> with `coep-frame-resource-needs-coep-header`, including the godash worker
-> script (the app then boots to the worker-crash screen). Non-wasm drives still
-> need the flags.
-
-Debugging the GUI through the integration test is the supported path: add
-breakpoints, logging, or extra steps to the test (and the helpers in
-`integration_test/support/`) rather than running the app interactively. See
-`gui/README.md` and the upstream docs ([integration tests](https://docs.flutter.dev/testing/integration-tests),
-[driver tests with Web](https://github.com/flutter/flutter/blob/main/docs/contributing/testing/Running-Flutter-Driver-tests-with-Web.md)).
 
 ## Live test account (`CONCORD_SECRET`)
 
@@ -171,20 +118,8 @@ These are real community keys, so use them only for read/verify flows unless a
 test explicitly needs to write, and prefer a throwaway community for mutations.
 
 The same `.env` holds `BLOSSOM_SERVER` (the live Blossom server, e.g.
-`https://blossom.ditto.pub`). `gui/integration_test/live_smoke_test.dart` reads
-it (with `CONCORD_SECRET`) via `--dart-define-from-file=../.env` and, when set,
-runs a live upload→fetch→decrypt round-trip. New installs otherwise default to
-that same server (change it in Settings).
-
-**NIP-07 without an extension:** `gui/integration_test/nip07_smoke_test.dart`
-logs in through the NIP-07 path with no browser extension by installing a fake
-`window.nostr` (`integration_test/support/fake_nip07_web.dart`) backed by the
-same `CONCORD_SECRET`. The fake delegates signing and NIP-44 to the engine's
-gated `DevSigner` RPCs (`gui/go/rpc/devsigner.go`; `EnableDevSigner` in
-`app.proto`), which are inert until the harness enables them and are never
-called by the app. Rebuild the served worker after a Go change, since the
-DevSigner is compiled in
-(`GOOS=js GOARCH=wasm go build -C gui/go -tags debug -o gui/web/worker.wasm`).
+`https://blossom.ditto.pub`), which the GUI's live smoke tests in `../nosuta`
+use. New installs otherwise default to that same server (change it in Settings).
 
 ## Persisted warm-open caches (do not break)
 
@@ -206,10 +141,6 @@ consistent when you touch the store or session fold:
   (`client/latestpersist.go`). Reused only while the channel's current
   Chat-Plane scope's newest stored wrap id is unchanged (a sound freshness
   bound: an older late arrival cannot change the newest id or "latest").
-- `concord/gui/relay-cooldowns` — relay connect-failure cooldowns
-  (`github.com/nosuta/nostr` `CooldownStore`, wired by `gui/go/rpc`). A failed relay is
-  skipped across runs until its cooldown ends; the pool falls back to the full
-  set when every relay is cooling down.
 - `events.rumor` (SQLite column) — the decrypted rumor of a stored chat wrap,
   written once when the wrap is first opened and verified (`ApplyOpened` and the
   `queryOpened` read helper, `client/session.go`; STORE_TODO S2). A read returns
@@ -244,12 +175,11 @@ performance work (P0–P2 + follow-ups — batched sync, persisted opened-rumor/
 watermark caches, explicit full-sync, Web OPFS reload fix), verified live on Web.
 
 Open: CORD-06 live verification, interop fixtures/live verification, CORD-07
-Flutter GUI + video/screenshare and the manual Armada browser confirmation
-(engine, broker, CLI `call`, and the `av/` headless bot landed; bot×2 E2EE verified
-against a local livekit-server and Armada's production broker/SFU, media layer
-byte-matched to livekit-client), Phase 13 (GUI via godash + Flutter), and the
-November 2026 spec revision catch-up ("Roles v2" wave, Concord PR #23/#25 —
-Phase R1 foundation done, the Roles v2 read path (R2a) is done; R2b/R3/R4 are
-done; P2P voice over iroh was researched but WITHDRAWN (cost of RFC 7250 RPK
-support); the brokered CORD-07 §2 call path remains. GUI work (Phase 13) is
-next.)
+video/screenshare and the manual Armada browser confirmation (engine, broker,
+CLI `call`, and the `av/` headless bot landed; bot×2 E2EE verified against a
+local livekit-server and Armada's production broker/SFU, media layer
+byte-matched to livekit-client), and the November 2026 spec revision catch-up
+("Roles v2" wave, Concord PR #23/#25 — Phase R1 foundation done, the Roles v2
+read path (R2a) is done; R2b/R3/R4 are done; P2P voice over iroh was researched
+but WITHDRAWN (cost of RFC 7250 RPK support); the brokered CORD-07 §2 call path
+remains). GUI work continues in the sibling `../nosuta` repository.

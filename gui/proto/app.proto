@@ -1,0 +1,223 @@
+syntax = "proto3";
+
+package pb;
+
+option go_package = "github.com/nosuta/concord-go/gui/pb";
+
+// AppService owns the process-level wiring: it decides which relays the
+// engine talks to and brings the persisted accounts online. It must be called
+// once at start-up before any account or community operation.
+message InitializeRequest {
+  // Relay URLs the engine uses for communities that advertise none.
+  repeated string relays = 1;
+}
+
+message InitializeResponse {
+  // Local account public keys (hex), in stable order.
+  repeated string accounts = 1;
+  // Hex pubkey selected as the active account, or empty when none exists.
+  string active_account = 2;
+  // Effective persisted settings.
+  Settings settings = 3;
+  // Per-channel read markers, so the UI can show unread badges across
+  // restarts.
+  repeated ReadMarker read_markers = 4;
+  // Last community/channel the user had open, so the shell can restore it on
+  // launch (GUI-32). Empty when the user has never opened one.
+  LastView last_view = 5;
+  // Followed threads, so the channel list can show them across restarts.
+  repeated ThreadSubscription thread_subscriptions = 6;
+}
+
+// ThreadSubscription is one followed thread: the breadcrumb the channel list
+// needs to render it (icon + title) and reopen it (root message) without
+// loading the root first, plus the newest reply millisecond the user has seen
+// for the unread badge.
+message ThreadSubscription {
+  string community = 1;
+  string channel = 2;
+  // Root message rumor id (hex).
+  string root = 3;
+  // Root message author (hex), so the shell can open it as a Message.
+  string root_author = 4;
+  // One-line title preview of the root's content.
+  string title = 5;
+  // Root message timestamp (unix milliseconds).
+  uint64 root_at = 6;
+  // Newest reply millisecond the user has seen (0 = never seen).
+  uint64 read_at = 7;
+}
+
+message SubscribeThreadRequest {
+  ThreadSubscription subscription = 1;
+}
+
+message SubscribeThreadResponse {
+  ThreadSubscription subscription = 1;
+}
+
+message UnsubscribeThreadRequest {
+  string community = 1;
+  string channel = 2;
+  string root = 3;
+}
+
+message UnsubscribeThreadResponse {}
+
+message SetThreadReadMarkerRequest {
+  string community = 1;
+  string channel = 2;
+  string root = 3;
+  uint64 at = 4;
+}
+
+message SetThreadReadMarkerResponse {}
+
+// LastView is the community/channel the user last had open. channel is empty
+// when the last view was a community without a selected channel.
+message LastView {
+  string community = 1;
+  string channel = 2;
+}
+
+message GetLastViewRequest {}
+
+message GetLastViewResponse {
+  LastView last_view = 1;
+}
+
+message SetLastViewRequest {
+  LastView last_view = 1;
+}
+
+message SetLastViewResponse {}
+
+// ReadMarker is the newest chat timestamp (unix milliseconds) the user has
+// seen in one channel. It is keyed by community and channel id.
+message ReadMarker {
+  string community = 1;
+  string channel = 2;
+  uint64 at = 3;
+}
+
+message SetReadMarkerRequest {
+  string community = 1;
+  string channel = 2;
+  uint64 at = 3;
+}
+
+message SetReadMarkerResponse {}
+
+// Settings are the app-level preferences the engine persists.
+message Settings {
+  // Outbox relay set (NIP-65 write relays): where the app publishes, and the
+  // default set for communities that advertise none. Empty means offline.
+  repeated string relays = 1;
+  // Theme: "system", "light", or "dark".
+  string theme = 2;
+  // Locale: "system", "en", or "ja". Empty is treated as "system".
+  string locale = 3;
+  // SFU broker origin used to join CORD-07 calls (GUI-35). Empty disables
+  // the Call affordance.
+  string broker = 4;
+  // Field 5 was the removed profile_outbox switch: profile lookups no longer
+  // fan out to each author's NIP-65 outbox because kind-0 updates are now
+  // published to the community relays as well.
+  reserved 5;
+  reserved "profile_outbox";
+  // Inbox relay set (NIP-65 read relays): where the app reads general events
+  // (community/invite/system/mention planes). Empty falls back to the outbox
+  // set.
+  repeated string inbox_relays = 6;
+  // DM relay set (NIP-17 kind 10050): where direct messages are read from.
+  // DM reads only from this set. Empty falls back to the inbox set.
+  repeated string dm_relays = 7;
+  // Blossom servers media uploads go to, tried in order. Empty disables
+  // media upload.
+  repeated string blossom_servers = 8;
+  // Base URL used to mint shareable invite links:
+  // <invite_link_base>/invite/<naddr>#<fragment>. Empty means the frontend
+  // derives the serving origin on Web, and falls back to the bare
+  // `naddr#fragment` form on native (where there is no serving origin).
+  string invite_link_base = 9;
+}
+
+message GetSettingsRequest {}
+
+message GetSettingsResponse {
+  Settings settings = 1;
+}
+
+message SetSettingsRequest {
+  Settings settings = 1;
+}
+
+message SetSettingsResponse {
+  // Effective settings after the update.
+  Settings settings = 1;
+}
+
+// Dev signer (test-only). These methods let the integration tests install a
+// fake `window.nostr` backed by the CONCORD_SECRET, so the NIP-07 flows run
+// headlessly without a browser extension. They are inert until
+// EnableDevSigner is called and MUST NOT be used by the app.
+message EnableDevSignerRequest {}
+
+message EnableDevSignerResponse {}
+
+message DevGetPublicKeyRequest {
+  string secret = 1;
+}
+
+message DevGetPublicKeyResponse {
+  string pubkey = 1;
+}
+
+// DevSignEventRequest.event is the NIP-07 signable JSON (kind, content, tags,
+// created_at); the response is the NIP-01 signed event JSON.
+message DevSignEventRequest {
+  string secret = 1;
+  string event = 2;
+}
+
+message DevSignEventResponse {
+  string event = 1;
+}
+
+message DevNip44EncryptRequest {
+  string secret = 1;
+  string recipient = 2;
+  string plaintext = 3;
+}
+
+message DevNip44EncryptResponse {
+  string ciphertext = 1;
+}
+
+message DevNip44DecryptRequest {
+  string secret = 1;
+  string sender = 2;
+  string ciphertext = 3;
+}
+
+message DevNip44DecryptResponse {
+  string plaintext = 1;
+}
+
+service AppService {
+  rpc Initialize(InitializeRequest) returns (InitializeResponse);
+  rpc GetSettings(GetSettingsRequest) returns (GetSettingsResponse);
+  rpc SetSettings(SetSettingsRequest) returns (SetSettingsResponse);
+  rpc SetReadMarker(SetReadMarkerRequest) returns (SetReadMarkerResponse);
+  rpc SubscribeThread(SubscribeThreadRequest) returns (SubscribeThreadResponse);
+  rpc UnsubscribeThread(UnsubscribeThreadRequest) returns (UnsubscribeThreadResponse);
+  rpc SetThreadReadMarker(SetThreadReadMarkerRequest) returns (SetThreadReadMarkerResponse);
+  rpc GetLastView(GetLastViewRequest) returns (GetLastViewResponse);
+  rpc SetLastView(SetLastViewRequest) returns (SetLastViewResponse);
+  // Test-only NIP-07 fake; see the Dev* messages above.
+  rpc EnableDevSigner(EnableDevSignerRequest) returns (EnableDevSignerResponse);
+  rpc DevGetPublicKey(DevGetPublicKeyRequest) returns (DevGetPublicKeyResponse);
+  rpc DevSignEvent(DevSignEventRequest) returns (DevSignEventResponse);
+  rpc DevNip44Encrypt(DevNip44EncryptRequest) returns (DevNip44EncryptResponse);
+  rpc DevNip44Decrypt(DevNip44DecryptRequest) returns (DevNip44DecryptResponse);
+}

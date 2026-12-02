@@ -1,0 +1,81 @@
+syntax = "proto3";
+
+package pb;
+
+option go_package = "github.com/nosuta/concord-go/gui/pb";
+
+import "message.proto";
+
+// ReferenceCard is a link preview for a Nostr reference found in a chat
+// message: a shareable invite link (`<origin>/invite/naddr1...#fragment`), a
+// bare `naddr1...`, a bare `naddr1...` inside a web URL, or a NIP-19
+// `nostr:naddr1...`. The engine only fetches when the reference carries relay
+// hints, so a coordinate pasted into a message never fans a lookup out across
+// the client's configured relays (GUI-58).
+//
+// An empty card (kind UNKNOWN, no title) means "nothing to show"; the caller
+// renders the plain link instead.
+message ReferenceCard {
+  enum Kind {
+    UNKNOWN = 0;
+    // A live invite link with a decryptable bundle.
+    INVITE = 1;
+    // A kind-0 profile.
+    PROFILE = 2;
+    // Any other addressable event.
+    EVENT = 3;
+    // A NIP-51 kind-30030 emoji set, previewed with its emojis.
+    EMOJI_SET = 4;
+  }
+
+  Kind kind = 1;
+  // Primary heading: community name, profile display name, ...
+  string title = 2;
+  // Secondary line: invite label, profile about, ...
+  string subtitle = 3;
+  // Author pubkey (hex) for a profile or generic event card.
+  string author = 4;
+  // Nostr event kind for a generic event card.
+  int64 event_kind = 5;
+  // Community id (hex) for an invite card.
+  string community = 6;
+  // CORD-02 §6 icon pointer for an invite card, inlined so this proto does not
+  // import community.proto. Empty url means no icon.
+  string icon_url = 7;
+  string icon_key = 8;
+  string icon_nonce = 9;
+  string icon_hash = 10;
+  // Invite expiry (unix-ms; 0 = no deadline).
+  int64 expires_at = 11;
+  // Granted channel count for an invite card.
+  int32 channel_count = 12;
+  // NIP-30 definitions an EMOJI_SET card previews.
+  repeated Emoji emojis = 13;
+  // Canonical `30030:<pubkey>:<d>` coordinate of the emoji set.
+  string emoji_set_address = 14;
+  // The bare naddr (carrying relay hints) the card was resolved from, used by
+  // the favorite toggle.
+  string naddr = 15;
+  // Why an INVITE card has no preview (expired, revoked, unreachable, ...).
+  // Empty on a successful card. The chat renderer treats an error card as
+  // empty; the URL-route dialog shows the reason and still offers Join.
+  string error = 16;
+}
+
+message ResolveReferenceRequest {
+  // A raw invite link (URL or bare `naddr#fragment`) or a short/full naddr.
+  string reference = 1;
+  // Optional fetch bound in milliseconds for a user-initiated lookup (the URL
+  // route dialog). 0 uses the 12s chat-preview default; values are clamped to
+  // 25s so the RPC stays inside the frontend's read timeout.
+  int32 timeout_ms = 2;
+}
+
+service ReferenceService {
+  // Resolve fetches a message reference's preview. References without relay
+  // hints and unknown coordinates resolve to an empty card. A valid invite
+  // link whose bundle cannot be opened resolves to an INVITE card with `error`
+  // set, so the URL-route dialog can explain the failure and still offer Join;
+  // chat treats that card as empty. Only internal errors are surfaced.
+  rpc Resolve(ResolveReferenceRequest) returns (ReferenceCard);
+}

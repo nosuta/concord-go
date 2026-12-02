@@ -1,0 +1,52 @@
+syntax = "proto3";
+
+package pb;
+
+option go_package = "github.com/nosuta/concord-go/gui/pb";
+
+// InviteService creates and revokes shareable invite links. The link signer
+// secret never leaves Go; Revoke references a link by its signer pubkey.
+message CreateInviteRequest {
+  string community = 1;
+  string label = 2;
+  // Unix-ms deadline after which joins are refused; 0 means no deadline.
+  int64 expires_at = 3;
+}
+
+message CreateInviteResponse {
+  // Shareable link in the bare `naddr#fragment` form the resolver accepts.
+  string link = 1;
+  // Bundle naddr coordinate.
+  string locator = 2;
+  // Relay-preserving codec fragment (the token).
+  string fragment = 3;
+  // Link signer pubkey (hex); pass it to Revoke.
+  string signer = 4;
+}
+
+message RevokeInviteRequest {
+  string community = 1;
+  // Link signer pubkey (hex), as returned by CreateInvite.
+  string signer = 2;
+}
+
+message RevokeInviteResponse {}
+
+message SendDirectInviteRequest {
+  string community = 1;
+  // Recipient as an npub1.../nprofile1... code or a 64-hex pubkey.
+  string recipient = 2;
+  string label = 3;
+  // Unix-ms deadline after which joins are refused; 0 means no deadline.
+  int64 expires_at = 4;
+}
+
+message SendDirectInviteResponse {}
+
+service InviteService {
+  rpc Create(CreateInviteRequest) returns (CreateInviteResponse);
+  rpc Revoke(RevokeInviteRequest) returns (RevokeInviteResponse);
+  // SendDirect giftwraps the invite bundle straight to a known recipient
+  // (CORD-05 §6), instead of minting a shareable link.
+  rpc SendDirect(SendDirectInviteRequest) returns (SendDirectInviteResponse);
+}

@@ -1,0 +1,226 @@
+syntax = "proto3";
+
+package pb;
+
+option go_package = "github.com/nosuta/concord-go/gui/pb";
+
+// CommunityService exposes the local view of the communities this install
+// belongs to. All operations act through client.Client; no protocol logic
+// lives here.
+// MediaPointer is a CORD-02 §6 encrypted-blob reference: the raw blob lives at
+// url and is decrypted with key/nonce, then checked against hash. Fields may be
+// empty when a client publishes a plain URL.
+message MediaPointer {
+  string url = 1;
+  string key = 2;
+  string nonce = 3;
+  string hash = 4;
+}
+
+message CommunityInfo {
+  // Community id (32-byte hex).
+  string id = 1;
+  // Local account that owns this session (hex pubkey).
+  string account = 2;
+  string name = 3;
+  string description = 4;
+  repeated string relays = 5;
+  // CORD-08 disappearing-messages timer in seconds (0 = off).
+  uint64 message_expiration = 6;
+  // Owner pubkey (hex).
+  string owner = 7;
+  // Optional CORD-02 §6 metadata media pointers.
+  MediaPointer icon = 8;
+  MediaPointer banner = 9;
+  // Unread is true when any channel has a stored chat message newer than the
+  // persisted read marker, so the community rail can flag unopened communities
+  // without opening them (GUI-54). It is a store-derived snapshot, not live.
+  bool unread = 10;
+}
+
+message ListCommunitiesRequest {}
+
+message ListCommunitiesResponse {
+  repeated CommunityInfo communities = 1;
+  // Pending is true when the engine has not finished its first Community List
+  // fetch for the account since it was built, so an empty `communities` is not
+  // yet proof that the account belongs to none. A client keeps its startup
+  // spinner (instead of the no-communities empty state) until Pending clears
+  // and re-lists while it is set.
+  bool pending = 2;
+}
+
+message MemberInfo {
+  // Member pubkey (hex).
+  string pubkey = 1;
+  // Present is the folded Guestbook state: joined and not left/kicked.
+  bool present = 2;
+  // Kicked marks an authorized Kick the target was asked to honor.
+  bool kicked = 3;
+  // Role ids (32-byte hex) the member currently holds, ordered by position
+  // (CORD-04 §4). Empty for the owner, who holds every role by definition.
+  repeated string role_ids = 4;
+  // group_id is the member's row section: "owner", the hex id of the member's
+  // most senior server-scope role, or "" when they hold no server role. Set on
+  // a grouped request so a client can draw section headers from contiguous
+  // groups without recomputing the grouping.
+  string group_id = 5;
+  // CORD-04 §8/§10: a live Timeout (unix seconds, 0 when inactive) and the
+  // nickname the community shows for this member (empty when none stands).
+  uint64 timeout_until = 6;
+  string nickname = 7;
+}
+
+// MemberGroupInfo summarizes one row section for the member list header.
+message MemberGroupInfo {
+  // Group key: "owner", a role id (hex), or "" for roleless members.
+  string id = 1;
+  // Members in the group across every page, for the section header count.
+  uint32 count = 2;
+}
+
+message ListMembersRequest {
+  string community = 1;
+  // Optional case-insensitive filter over the member's pubkey hex and its
+  // npub form. Empty lists every member.
+  string query = 2;
+  // Zero-based offset into the sorted, filtered member list, for paging.
+  uint32 offset = 3;
+  // Maximum members to return; 0 uses the server default.
+  uint32 limit = 4;
+  // Exact pubkey subset (hex). When non-empty, query/offset/limit are ignored
+  // and only these members are returned: used to resolve roles for a known
+  // author set (chat author colors) without loading the whole memberlist.
+  repeated string pubkeys = 5;
+  // grouped orders members by section (owner, then server-scope roles by
+  // position then id, then roleless) and sets each MemberInfo.group_id, so role
+  // sections stay contiguous across pages and the client can page without
+  // loading the whole memberlist.
+  bool grouped = 6;
+}
+
+message ListMembersResponse {
+  repeated MemberInfo members = 1;
+  // Total members matching the filter, for the paging UI. Equal to
+  // len(pubkeys) for a subset request.
+  uint32 total = 2;
+  // groups lists every section in display order with its total count, set on a
+  // grouped request. Empty otherwise.
+  repeated MemberGroupInfo groups = 3;
+}
+
+message CreateCommunityRequest {
+  // Local account pubkey (hex). Empty selects the active account.
+  string account = 1;
+  // Genesis community name.
+  string name = 2;
+  // When true, publish the genesis editions to relays.
+  bool publish_genesis = 3;
+  // Relay set for the new community (CORD-02 metadata). Empty uses the
+  // account's configured outbox relays.
+  repeated string relays = 4;
+}
+
+message CreateCommunityResponse {
+  CommunityInfo community = 1;
+}
+
+message JoinLinkRequest {
+  // Local account pubkey (hex). Empty selects the active account.
+  string account = 1;
+  // Invite link: a URL like `https://host/invite/<naddr>#<fragment>`, or the
+  // bare `naddr#fragment`.
+  string link = 2;
+}
+
+message JoinLinkResponse {
+  CommunityInfo community = 1;
+}
+
+message LeaveCommunityRequest {
+  // Local account pubkey (hex). Empty selects the active account.
+  string account = 1;
+  // Community id (32-byte hex).
+  string community = 2;
+}
+
+message LeaveCommunityResponse {}
+
+message MoveCommunityRequest {
+  // Local account pubkey (hex). Empty selects the active account.
+  string account = 1;
+  // Community id (32-byte hex) to move.
+  string community = 2;
+  // Neighbour community ids (hex) to place the community between; either may
+  // be empty to mean the start or the end of the rail.
+  string before = 3;
+  string after = 4;
+}
+
+message MoveCommunityResponse {}
+
+message GetMediaRequest {
+  // CORD-02 §6 media pointer to fetch and (when keyed) decrypt.
+  MediaPointer pointer = 1;
+}
+
+message GetMediaResponse {
+  // Decrypted image bytes; empty when absent or unreadable.
+  bytes data = 1;
+  bool found = 2;
+}
+
+message UploadMediaRequest {
+  // Local account pubkey (hex). Empty selects the active account.
+  string account = 1;
+  // Blossom server base URL. Empty uses the configured default set.
+  string server = 2;
+  // MIME type of data (for example image/png).
+  string content_type = 3;
+  bytes data = 4;
+  // Encrypt with AES-256-GCM before upload (the community/chat media
+  // convention); the returned pointer then carries key/nonce.
+  bool encrypt = 5;
+}
+
+message UploadMediaResponse {
+  // Pointer to the uploaded blob (URL plus key/nonce/hash when encrypted).
+  MediaPointer pointer = 1;
+}
+
+message SetCommunityMediaRequest {
+  // Local account pubkey (hex). Empty selects the active account.
+  string account = 1;
+  // Community id (32-byte hex).
+  string community = 2;
+  // Icon pointer to set; ignored when remove_icon is true.
+  MediaPointer icon = 3;
+  bool remove_icon = 4;
+  // Banner pointer to set; ignored when remove_banner is true.
+  MediaPointer banner = 5;
+  bool remove_banner = 6;
+}
+
+message SetCommunityMediaResponse {}
+
+service CommunityService {
+  rpc List(ListCommunitiesRequest) returns (ListCommunitiesResponse);
+  rpc Create(CreateCommunityRequest) returns (CreateCommunityResponse);
+  rpc JoinLink(JoinLinkRequest) returns (JoinLinkResponse);
+  rpc Leave(LeaveCommunityRequest) returns (LeaveCommunityResponse);
+  // Move reorders a membership in the account's self-encrypted Community List
+  // (CORD-02 §8) by minting a fractional index and republishing the list.
+  rpc Move(MoveCommunityRequest) returns (MoveCommunityResponse);
+  rpc ListMembers(ListMembersRequest) returns (ListMembersResponse);
+  // GetMedia fetches (and when keyed, decrypts) a CORD-02 §6 blob in Go, so
+  // the Web worker does the CPU-heavy AES work instead of the Dart UI thread
+  // (GUI-29). The bytes are returned for Dart to render with Image.memory.
+  rpc GetMedia(GetMediaRequest) returns (GetMediaResponse);
+  // UploadMedia encrypts (optionally) and uploads a blob to a Blossom server
+  // (BUD-02), returning the CORD-02 §6 pointer to store. The Web worker does
+  // the network and AES work so the Dart UI thread only supplies the bytes.
+  rpc UploadMedia(UploadMediaRequest) returns (UploadMediaResponse);
+  // SetCommunityMedia republishes the community's Control Plane metadata with a
+  // new icon and/or banner (or clears them).
+  rpc SetCommunityMedia(SetCommunityMediaRequest) returns (SetCommunityMediaResponse);
+}

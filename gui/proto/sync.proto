@@ -1,0 +1,86 @@
+syntax = "proto3";
+
+package pb;
+
+option go_package = "github.com/nosuta/concord-go/gui/pb";
+
+// SyncService controls the engine's differential sync and the live
+// subscription (Run) lifecycle per community, plus a status snapshot used to
+// warn about dropped events.
+message SyncRequest {
+  string community = 1;
+  // Maximum seconds to wait for the sync pass; 0 uses the server default.
+  uint32 timeout_seconds = 2;
+  // When true, also sync every channel's Chat plane — the explicit "sync
+  // everything" pass (used to recover dropped live events). The default is a
+  // state-only pass (Control/Guestbook/dissolution); Chat is fetched per
+  // channel on demand, so a large community does not pay for every channel
+  // here.
+  bool full = 3;
+}
+
+message SyncResponse {
+  int32 stored = 1;
+  uint64 cursor = 2;
+}
+
+message RunRequest {
+  string community = 1;
+}
+
+message RunResponse {
+  bool running = 1;
+}
+
+message StopRequest {
+  string community = 1;
+}
+
+message StopResponse {
+  bool stopped = 1;
+}
+
+message StatusRequest {}
+
+message ReconnectRequest {}
+
+message ReconnectResponse {
+  // The number of relays the pool was asked to dial after its connect-failure
+  // cooldowns were cleared.
+  uint32 relays = 1;
+}
+
+message CommunityStatus {
+  string community = 1;
+  bool running = 2;
+}
+
+// RelayStatus is one relay's live connection state, used by the connectivity
+// banner (GUI-12).
+message RelayStatus {
+  string url = 1;
+  bool connected = 2;
+  // Unix seconds until which the pool skips this relay after a connect
+  // failure. The banner counts the wait down so an offline client explains
+  // itself instead of looking hung.
+  uint64 cooldown_until = 3;
+}
+
+message StatusResponse {
+  // Total engine events dropped because a subscriber's buffer was full.
+  uint64 dropped_events = 1;
+  repeated CommunityStatus communities = 2;
+  // The union of configured relays and every open session's relays, with
+  // whether the pool currently holds a live connection to each.
+  repeated RelayStatus relays = 3;
+}
+
+service SyncService {
+  rpc Sync(SyncRequest) returns (SyncResponse);
+  rpc Run(RunRequest) returns (RunResponse);
+  rpc Stop(StopRequest) returns (StopResponse);
+  rpc Status(StatusRequest) returns (StatusResponse);
+  // Reconnect forgets the pool's connect-failure cooldowns and dials every
+  // relay the engine uses, so a manual reconnect is as immediate as a restart.
+  rpc Reconnect(ReconnectRequest) returns (ReconnectResponse);
+}

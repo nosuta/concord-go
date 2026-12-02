@@ -1,0 +1,48 @@
+syntax = "proto3";
+
+package pb;
+
+option go_package = "github.com/nosuta/concord-go/gui/pb";
+
+// Nip07ReverseService is a Go->Dart reverse service (godash): the engine calls
+// it when an account is backed by a browser extension instead of a local
+// secret. The Dart side forwards SignEvent to window.nostr. Events travel as
+// NIP-01 JSON so the wire shape stays identical to NIP-07.
+
+message SignEventRequest {
+  // The unsigned event as NIP-07 JSON: kind, content, tags, created_at.
+  string event = 1;
+}
+
+message SignEventResponse {
+  // The signed event as NIP-01 JSON: adds pubkey, id, sig.
+  string event = 1;
+}
+
+message Nip44EncryptRequest {
+  string plaintext = 1;
+  // Recipient public key (hex).
+  string recipient = 2;
+}
+
+message Nip44EncryptResponse {
+  // NIP-44 base64 ciphertext.
+  string ciphertext = 1;
+}
+
+message Nip44DecryptRequest {
+  // NIP-44 base64 ciphertext.
+  string ciphertext = 1;
+  // Sender public key (hex).
+  string sender = 2;
+}
+
+message Nip44DecryptResponse {
+  string plaintext = 1;
+}
+
+service Nip07ReverseService {
+  rpc SignEvent(SignEventRequest) returns (SignEventResponse);
+  rpc Nip44Encrypt(Nip44EncryptRequest) returns (Nip44EncryptResponse);
+  rpc Nip44Decrypt(Nip44DecryptRequest) returns (Nip44DecryptResponse);
+}

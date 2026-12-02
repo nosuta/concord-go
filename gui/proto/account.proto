@@ -1,0 +1,113 @@
+syntax = "proto3";
+
+package pb;
+
+option go_package = "github.com/nosuta/concord-go/gui/pb";
+
+// AccountService manages the local keyring. Secret keys never leave the Go
+// side: GenerateIdentity mints a key in-process and returns only the public
+// key, and ImportSecret accepts a secret for storage but never echoes it.
+message GenerateIdentityRequest {}
+
+message IdentityResponse {
+  // Account public key (hex).
+  string pubkey = 1;
+}
+
+message ImportSecretRequest {
+  // Secret key as 64-char hex or an nsec bech32 string.
+  string secret = 1;
+}
+
+message EncodeNpubRequest {
+  // Account public key (hex) to render as an npub share string.
+  string pubkey = 1;
+}
+
+message EncodeNpubResponse {
+  // The account as an npub bech32 string, for "share your profile".
+  string npub = 1;
+}
+
+message ListAccountsRequest {}
+
+message ListAccountsResponse {
+  repeated string accounts = 1;
+  string active_account = 2;
+}
+
+message SelectAccountRequest {
+  string pubkey = 1;
+}
+
+message SelectAccountResponse {}
+
+message LoginNip07Request {
+  // Public key the browser extension reports (hex). The secret never crosses
+  // the RPC boundary; signing goes back through Nip07ReverseService.
+  string pubkey = 1;
+}
+
+message LoginBunkerRequest {
+  // bunker:// URI naming the remote signer: the signer pubkey, its relays, and
+  // an optional connect secret. The signer holds the account secret.
+  string uri = 1;
+}
+
+message ExportSecretRequest {
+  // Local account public key (hex) whose secret should be exported.
+  string pubkey = 1;
+}
+
+message ExportSecretResponse {
+  // The secret as an nsec bech32 string. This is the only RPC that returns a
+  // secret to the frontend; it exists for an explicit, user-confirmed backup.
+  string nsec = 1;
+}
+
+message DeleteAccountRequest {
+  string pubkey = 1;
+}
+
+message DeleteAccountResponse {
+  // Remaining accounts (hex), and the new active account (may be empty).
+  repeated string accounts = 1;
+  string active_account = 2;
+}
+
+message LogoutAccountRequest {
+  string pubkey = 1;
+}
+
+message LogoutAccountResponse {
+  // Remaining accounts (hex), and the new active account (may be empty).
+  repeated string accounts = 1;
+  string active_account = 2;
+}
+
+service AccountService {
+  rpc GenerateIdentity(GenerateIdentityRequest) returns (IdentityResponse);
+  rpc ImportSecret(ImportSecretRequest) returns (IdentityResponse);
+  rpc ListAccounts(ListAccountsRequest) returns (ListAccountsResponse);
+  rpc SelectAccount(SelectAccountRequest) returns (SelectAccountResponse);
+  // LoginNip07 registers an external, web-only account backed by window.nostr.
+  rpc LoginNip07(LoginNip07Request) returns (IdentityResponse);
+  // LoginBunker registers a NIP-46 remote-signer account from a bunker:// URI.
+  // The account secret stays with the signer; the engine talks to it over the
+  // signer's relays.
+  rpc LoginBunker(LoginBunkerRequest) returns (IdentityResponse);
+  // ExportSecret returns an nsec for an explicit, user-confirmed backup.
+  // External (NIP-07) accounts have no secret to export.
+  rpc ExportSecret(ExportSecretRequest) returns (ExportSecretResponse);
+  // EncodeNpub renders a public key as an npub for "share your profile". The
+  // key is public, so external (NIP-07) accounts work here too.
+  rpc EncodeNpub(EncodeNpubRequest) returns (EncodeNpubResponse);
+  // DeleteAccount removes a local key or external account and forgets its
+  // community memberships.
+  rpc DeleteAccount(DeleteAccountRequest) returns (DeleteAccountResponse);
+  // LogoutAccount signs the account out of this device without forgetting its
+  // community memberships or deleting its local community data, so logging back
+  // in with the same key restores them. Unlike DeleteAccount it publishes no
+  // Community List tombstones.
+  rpc LogoutAccount(LogoutAccountRequest) returns (LogoutAccountResponse);
+}

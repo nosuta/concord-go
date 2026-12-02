@@ -1,0 +1,5 @@
+# godash:template sha256:4f46c5844dbeafa819e90e3109ecd485955dbbfe46681760698cc2a62c51a8d0
+/*
+  Cross-Origin-Embedder-Policy: require-corp
+  Cross-Origin-Opener-Policy: same-origin
+  Strict-Transport-Security: max-age=63072000; includeSubDomains; preload

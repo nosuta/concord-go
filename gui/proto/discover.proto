@@ -1,0 +1,79 @@
+syntax = "proto3";
+
+package pb;
+
+option go_package = "github.com/nosuta/concord-go/gui/pb";
+
+// DiscoverService exposes Armada's Discover public-community directory: the
+// kind-3314 announcements whose content carries a shareable CORD-05 invite
+// link, with each link's encrypted bundle resolved so a card can render the
+// community's name, description, banner, icon and relays. All fetching and
+// decryption happens in client.Client; this is a thin translation.
+
+// DiscoverCommunity is one public listing.
+message DiscoverCommunity {
+  // The shareable invite link carried by the announcement, ready for Join.
+  string link = 1;
+  // The bundle coordinate's author (hex), the de-duplication key.
+  string link_signer = 2;
+  // The announcement author (hex): the account that shared the listing.
+  string inviter = 3;
+  // The kind-3314 announcement's event id (hex) and created_at (unix seconds).
+  string event_id = 4;
+  int64 created_at = 5;
+  // Whether the encrypted bundle was resolved.
+  bool resolved = 6;
+  // Why a listing could not be resolved (unreachable relay, etc.).
+  string error = 7;
+  // Resolved bundle fields (present when resolved).
+  string community = 8;
+  string name = 9;
+  string description = 10;
+  // CORD-02 §6 icon and banner pointers, inlined so this proto does not import
+  // community.proto. Empty url means no media.
+  string icon_url = 11;
+  string icon_key = 12;
+  string icon_nonce = 13;
+  string icon_hash = 14;
+  string banner_url = 15;
+  string banner_key = 16;
+  string banner_nonce = 17;
+  string banner_hash = 18;
+  repeated string relays = 19;
+  string owner = 20;
+  uint32 channel_count = 21;
+  int64 expires_at = 22;
+  // removed marks a listing the server processed but dropped (a revoked link,
+  // an unreachable bundle, or a bundle with no relays). The client drops the
+  // card, which also clears a stale cached row.
+  bool removed = 23;
+}
+
+// DiscoverEvent is one item on the stream: a listing, or the page terminator
+// carrying the cursor for the next, older page.
+message DiscoverEvent {
+  oneof event {
+    DiscoverCommunity community = 1;
+    // next_cursor is the `until` to request the next page (0 = no more). It is
+    // emitted once at the end of every page, so the client can page even when a
+    // page's listings were all dropped.
+    int64 next_cursor = 2;
+  }
+}
+
+message StreamDiscoverCommunitiesRequest {
+  // Maximum announcements to request per relay; 0 uses the engine default.
+  uint32 limit = 1;
+  // until pages backwards (keyset, inclusive): 0 for the newest page, else the
+  // previous page's next_cursor.
+  int64 until = 2;
+}
+
+service DiscoverService {
+  // StreamCommunities streams the directory, newest first. On the first page
+  // (until = 0) it emits the cached snapshot immediately, then revalidates with
+  // fresh listings. Each resolved listing is emitted as it completes, followed
+  // by the page's next_cursor. A dropped listing is emitted with removed set.
+  // There is no numbered paging: the directory is a flat, append-only list.
+  rpc StreamCommunities(StreamDiscoverCommunitiesRequest) returns (stream DiscoverEvent);
+}

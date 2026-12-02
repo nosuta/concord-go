@@ -1,0 +1,115 @@
+syntax = "proto3";
+
+package pb;
+
+option go_package = "github.com/nosuta/concord-go/gui/pb";
+
+// InboxInvite is one invite link the account received in a message (DM or
+// community chat), aggregated for the Inbox's Invite rows.
+message InboxInvite {
+  // The full shareable invite link (locator and fragment), empty for a Direct
+  // Invite.
+  string link = 1;
+  // The invite bundle's link signer (naddr author), hex; empty for a Direct
+  // Invite.
+  string signer = 2;
+  // Relay hints carried by the locator.
+  repeated string relays = 3;
+  // The sender who posted the link, hex (empty when unknown).
+  string from = 4;
+  // Message time in unix milliseconds.
+  uint64 at = 5;
+  // Whether the user already opened or joined the invite.
+  bool handled = 6;
+  // A stable id: the link for a link invite, the community id (hex) for a
+  // Direct Invite. Pass it to JoinInvite / MarkInviteHandled.
+  string id = 7;
+  // "link" or "direct" (CORD-05 §6).
+  string kind = 8;
+}
+
+message ListInvitesRequest {
+  // Account pubkey (hex); empty uses the active account.
+  string account = 1;
+}
+
+message ListInvitesResponse {
+  repeated InboxInvite invites = 1;
+}
+
+message MarkInviteHandledRequest {
+  string account = 1;
+  // The invite id returned by ListInvites.
+  string link = 2;
+  bool handled = 3;
+}
+
+message MarkInviteHandledResponse {}
+
+message JoinInviteRequest {
+  string account = 1;
+  // The invite id returned by ListInvites.
+  string id = 2;
+}
+
+message JoinInviteResponse {
+  // The joined community's id (hex). The caller reloads its community list to
+  // get the full record.
+  string community = 1;
+}
+
+// InboxMention is one chat message that mentions the account, across
+// communities.
+message InboxMention {
+  string community = 1;
+  string channel = 2;
+  string author = 3;
+  string content = 4;
+  uint64 at = 5;
+  string id = 6;
+}
+
+message ListMentionsRequest {
+  string account = 1;
+}
+
+message ListMentionsResponse {
+  repeated InboxMention mentions = 1;
+  // The account's mentions read marker (unix milliseconds); a mention newer
+  // than this is unread.
+  uint64 read_at = 2;
+}
+
+message MarkMentionsReadRequest {
+  string account = 1;
+  uint64 at = 2;
+}
+
+message MarkMentionsReadResponse {}
+
+// GetSystemRead / MarkSystemRead track the newest bundled release version the
+// user has seen, so the system row is unread when a new version ships. The
+// version is an opaque string owned by the frontend (its bundled release
+// notes); the engine only stores it.
+message GetSystemReadRequest {}
+
+message GetSystemReadResponse {
+  string version = 1;
+}
+
+message MarkSystemReadRequest {
+  string version = 1;
+}
+
+message MarkSystemReadResponse {}
+
+// InboxService aggregates the non-DM Inbox rows. It is account-level.
+service InboxService {
+  rpc ListInvites(ListInvitesRequest) returns (ListInvitesResponse);
+  rpc MarkInviteHandled(MarkInviteHandledRequest) returns (MarkInviteHandledResponse);
+  rpc JoinInvite(JoinInviteRequest) returns (JoinInviteResponse);
+  rpc ListMentions(ListMentionsRequest) returns (ListMentionsResponse);
+  rpc MarkMentionsRead(MarkMentionsReadRequest) returns (MarkMentionsReadResponse);
+  rpc GetSystemRead(GetSystemReadRequest) returns (GetSystemReadResponse);
+  rpc MarkSystemRead(MarkSystemReadRequest) returns (MarkSystemReadResponse);
+}

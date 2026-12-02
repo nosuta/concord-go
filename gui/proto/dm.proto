@@ -1,0 +1,109 @@
+syntax = "proto3";
+
+package pb;
+
+option go_package = "github.com/nosuta/concord-go/gui/pb";
+
+// DmConversation is one NIP-17 direct-message conversation summary for the
+// Inbox list. Peer is the other party's pubkey (hex).
+message DmConversation {
+  string peer = 1;
+  // Last activity time in unix milliseconds.
+  uint64 last_at = 2;
+  // Short preview of the newest message.
+  string last_text = 3;
+  // Whether the newest incoming message is newer than the read marker.
+  bool unread = 4;
+  bool muted = 5;
+  // Whether the peer has sent messages but this account never replied, i.e. a
+  // message request from an unknown sender.
+  bool request = 6;
+  // Whether this account has blocked the peer.
+  bool blocked = 7;
+}
+
+// DmMessage is one decoded direct message.
+message DmMessage {
+  string id = 1;
+  // Conversation peer (hex).
+  string peer = 2;
+  // Sender (hex).
+  string author = 3;
+  string content = 4;
+  // Sender-declared time in unix milliseconds.
+  uint64 at = 5;
+  // True when this account sent it.
+  bool outgoing = 6;
+}
+
+message ListDmConversationsRequest {
+  // Account pubkey (hex); empty uses the active account.
+  string account = 1;
+}
+
+message ListDmConversationsResponse {
+  repeated DmConversation conversations = 1;
+}
+
+message ListDmMessagesRequest {
+  string account = 1;
+  string peer = 2;
+  // Pagination cursor: return messages strictly older than this unix-ms time;
+  // 0 requests the newest page.
+  uint64 before = 3;
+  // Maximum messages to return; 0 uses the default page size.
+  int32 limit = 4;
+}
+
+message ListDmMessagesResponse {
+  repeated DmMessage messages = 1;
+  // Whether older messages remain before the oldest one returned.
+  bool more = 2;
+}
+
+message SendDmRequest {
+  string account = 1;
+  string peer = 2;
+  string text = 3;
+}
+
+message SendDmResponse {
+  DmMessage message = 1;
+  // Non-empty when the message was stored locally but could not be delivered.
+  string warning = 2;
+}
+
+message MarkDmReadRequest {
+  string account = 1;
+  string peer = 2;
+  uint64 at = 3;
+}
+
+message MarkDmReadResponse {}
+
+message SetDmMutedRequest {
+  string account = 1;
+  string peer = 2;
+  bool muted = 3;
+}
+
+message SetDmMutedResponse {}
+
+message BlockDmRequest {
+  string account = 1;
+  string peer = 2;
+  bool blocked = 3;
+}
+
+message BlockDmResponse {}
+
+// DmService is the account-level NIP-17 direct-message facade. It is not tied
+// to a community: every call takes (or defaults) an account.
+service DmService {
+  rpc ListConversations(ListDmConversationsRequest) returns (ListDmConversationsResponse);
+  rpc ListMessages(ListDmMessagesRequest) returns (ListDmMessagesResponse);
+  rpc Send(SendDmRequest) returns (SendDmResponse);
+  rpc MarkRead(MarkDmReadRequest) returns (MarkDmReadResponse);
+  rpc SetMuted(SetDmMutedRequest) returns (SetDmMutedResponse);
+  rpc Block(BlockDmRequest) returns (BlockDmResponse);
+}

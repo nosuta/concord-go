@@ -1,0 +1,4 @@
+# Cloudflare Pages SPA fallback for invite URL routes (CORD-05 link base).
+# The app uses path routing, so /invite/<naddr> must be served by index.html.
+# The fragment (#<token>) never reaches Cloudflare; the browser keeps it.
+/invite/* /index.html 200

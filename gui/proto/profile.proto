@@ -1,0 +1,72 @@
+syntax = "proto3";
+
+package pb;
+
+option go_package = "github.com/nosuta/concord-go/gui/pb";
+
+// ProfileService resolves Nostr kind-0 metadata (name, avatar) for a set of
+// authors, so the UI can show names instead of raw keys. It is best-effort:
+// authors without metadata are omitted and the caller falls back to a
+// shortened key.
+message ProfileInfo {
+  // Author public key (hex).
+  string pubkey = 1;
+  // kind-0 "name".
+  string name = 2;
+  // kind-0 "display_name"; preferred over name when present.
+  string display_name = 3;
+  // kind-0 "about".
+  string about = 4;
+  // kind-0 "picture" (avatar URL).
+  string picture = 5;
+  // kind-0 "nip05" identifier.
+  string nip05 = 6;
+  // kind-0 event creation time (unix seconds).
+  uint64 updated_at = 7;
+  // NIP-24 "bot": the author self-identifies as an automated account. Drives
+  // the member-list Bot badge (Armada parity).
+  bool bot = 8;
+}
+
+message GetProfilesRequest {
+  // Community id (hex) whose relays should be queried. Empty uses the
+  // configured relays only.
+  string community = 1;
+  // Author public keys (hex).
+  repeated string pubkeys = 2;
+}
+
+message GetProfilesResponse {
+  // Profiles that were found, one per known author.
+  repeated ProfileInfo profiles = 1;
+}
+
+message PublishProfileRequest {
+  // Local account public key (hex). Empty selects the active account.
+  string account = 1;
+  // kind-0 "name", the short username. Empty clears the field.
+  string name = 2;
+  // kind-0 "display_name". Empty clears the field.
+  string display_name = 3;
+  // kind-0 "about". Empty clears the field.
+  string about = 4;
+  // kind-0 "picture" (avatar URL). Empty clears the field.
+  string picture = 5;
+  // kind-0 "nip05" identifier. Empty clears the field.
+  string nip05 = 6;
+  // NIP-24 "bot": the account self-identifies as automated.
+  bool bot = 7;
+}
+
+message PublishProfileResponse {
+  // The profile as published and cached by the engine.
+  ProfileInfo profile = 1;
+}
+
+service ProfileService {
+  rpc GetProfiles(GetProfilesRequest) returns (GetProfilesResponse);
+  // PublishProfile republishes the account's kind-0 metadata with the request's
+  // fields. Unknown keys already on the profile (banner, website, ...) are
+  // preserved by the engine.
+  rpc PublishProfile(PublishProfileRequest) returns (PublishProfileResponse);
+}

@@ -44,6 +44,14 @@ func (s *Session) CreateInvite(ctx context.Context, opts InviteOptions, at wire.
 	if err != nil {
 		return nil, err
 	}
+	// Encode the fragment up front: it is the only step that can refuse the
+	// community's relay set, and failing here must not leave a published bundle
+	// and an extended Registry behind. A community may list more relays than a
+	// fragment can carry; the bundle and the locator keep the full set.
+	fragment, err := invite.EncodeFragment(token, invite.BootstrapRelays(s.relays))
+	if err != nil {
+		return nil, err
+	}
 	linkSigner := nostr.Generate()
 	bundle := s.inviteBundle(opts)
 	event, err := invite.BundleEvent(bundle, linkSigner, token[:], ts)
@@ -54,10 +62,6 @@ func (s *Session) CreateInvite(ctx context.Context, opts InviteOptions, at wire.
 		return nil, err
 	}
 	if err := s.updateRegistry(ctx, linkSigner.Public(), true, ts); err != nil {
-		return nil, err
-	}
-	fragment, err := invite.EncodeFragment(token, s.relays)
-	if err != nil {
 		return nil, err
 	}
 	return &Invite{

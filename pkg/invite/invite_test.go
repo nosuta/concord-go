@@ -254,6 +254,19 @@ func TestFragmentRoundTrip(t *testing.T) {
 	}
 }
 
+func TestBootstrapRelays(t *testing.T) {
+	relays := []string{"wss://a.example", "wss://b.example", "wss://c.example", "wss://d.example"}
+	if got, want := BootstrapRelays(StockRelays), StockRelays; !reflect.DeepEqual(got, want) {
+		t.Fatalf("stock relays = %v, want %v", got, want)
+	}
+	if got, want := BootstrapRelays(relays), relays[:MaxBootstrapRelays]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("bootstrap relays = %v, want %v", got, want)
+	}
+	if got, want := BootstrapRelays(relays[:2]), relays[:2]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("short relay set = %v, want %v", got, want)
+	}
+}
+
 func TestFragmentRejectsInvalid(t *testing.T) {
 	var token [16]byte
 	if _, err := EncodeFragment(token, make([]string, MaxBootstrapRelays+1)); !errors.Is(err, ErrFragment) {

@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"reflect"
 	"testing"
 
 	"github.com/nosuta/concord-go/pkg/community"
@@ -50,6 +51,40 @@ func TestCreateInviteIsPublicAndRevocable(t *testing.T) {
 	}
 	if session.IsPublic() {
 		t.Fatalf("community should read as private after revoking the only link")
+	}
+}
+
+func TestCreateInviteCapsBootstrapRelays(t *testing.T) {
+	pool := newFakePool()
+	mem := store.NewMemStore()
+	t.Cleanup(func() { _ = mem.Close() })
+	c, err := New(Config{Pool: pool, Store: mem})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	owner, _ := c.AddAccount(nostr.SecretKey{3})
+	relays := []string{
+		"wss://one.example", "wss://two.example", "wss://three.example",
+		"wss://four.example", "wss://five.example",
+	}
+	session, err := c.CreateCommunity(owner, CommunityOptions{Relays: relays})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	inv, err := session.CreateInvite(context.Background(), InviteOptions{}, 1_700_000_000_000)
+	if err != nil {
+		t.Fatalf("create invite: %v", err)
+	}
+	if !reflect.DeepEqual(inv.Bundle.Relays, relays) {
+		t.Fatalf("bundle relays = %v, want the full set %v", inv.Bundle.Relays, relays)
+	}
+	_, boot, err := invite.DecodeFragment(inv.Fragment)
+	if err != nil {
+		t.Fatalf("decode fragment: %v", err)
+	}
+	if want := relays[:invite.MaxBootstrapRelays]; !reflect.DeepEqual(boot, want) {
+		t.Fatalf("bootstrap relays = %v, want %v", boot, want)
 	}
 }
 

@@ -38,6 +38,18 @@ var relayIDs = map[string]byte{
 
 func sameRelays(a, b []string) bool { return slices.Equal(a, b) }
 
+// BootstrapRelays selects the relay hints a link fragment carries. The stock
+// set is kept whole (it encodes as a single flag); any other set is cut to the
+// first MaxBootstrapRelays because CORD-05 §3 bounds the fragment. A community
+// may configure more relays than that: the bundle and the locator still name
+// the full set, so dropping the tail only loses a redundant fetch hint.
+func BootstrapRelays(relays []string) []string {
+	if sameRelays(relays, StockRelays) || len(relays) <= MaxBootstrapRelays {
+		return relays
+	}
+	return relays[:MaxBootstrapRelays]
+}
+
 // encodeRelay renders one relay entry: a dictionary id when known, a
 // wss-implied literal (leading 0x00), or a verbatim literal (leading 0xFF).
 func encodeRelay(url string) ([]byte, error) {

@@ -346,6 +346,26 @@ func TestHeldPostStaysOutOfHistoryInWriterWindow(t *testing.T) {
 	}
 }
 
+func TestOpenChannelDoesNotRetainShownPosts(t *testing.T) {
+	_, session := newOwnerSession(t)
+	ctx := context.Background()
+	ch, err := session.CreateChannel(ctx, community.ChannelDefinition{Name: "general"}, 1_700_000_000_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := session.SendMessageRumor(ctx, ch.ID, "open post", session.client.Now()); err != nil {
+		t.Fatal(err)
+	}
+	session.mu.Lock()
+	shown := len(session.shownPosts)
+	session.mu.Unlock()
+	// An open Channel cannot take a post back, so retaining its live traffic
+	// would only grow the Web session's heap.
+	if shown != 0 {
+		t.Fatalf("open channel retained %d shown posts, want 0", shown)
+	}
+}
+
 func TestStopWriterTakesBackPost(t *testing.T) {
 	c, session := newOwnerSession(t)
 	ctx := context.Background()
@@ -364,9 +384,23 @@ func TestStopWriterTakesBackPost(t *testing.T) {
 	}
 	session.mu.Lock()
 	shown := len(session.shownPosts)
+	var recorded shownPost
+	for _, post := range session.shownPosts {
+		recorded = post
+	}
 	session.mu.Unlock()
 	if shown != 1 {
 		t.Fatalf("shown posts = %d, want 1", shown)
+	}
+	// The shown set keeps only what a take-back judgment reads, not the body
+	// or the unrelated tags of every live message.
+	if recorded.rumor.Content != "" {
+		t.Errorf("shown post retained body %q", recorded.rumor.Content)
+	}
+	for _, tag := range recorded.rumor.Tags {
+		if len(tag) > 0 && tag[0] != "wepoch" && tag[0] != "wcert" {
+			t.Errorf("shown post retained unrelated tag %q", tag[0])
+		}
 	}
 	if err := session.StopWriter(ctx, ch.ID, session.account, now+50, now+300); err != nil {
 		t.Fatalf("stop writer: %v", err)

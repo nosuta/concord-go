@@ -3813,7 +3813,11 @@ func (s *Session) appendLedgerEntry(ctx context.Context, channelID [32]byte, ent
 }
 
 type shownPost struct {
-	channel    [32]byte
+	channel [32]byte
+	// rumor is a trimmed copy: only the author and the writer tags
+	// WriterPostStands reads, never the message body. Keeping every shown
+	// message whole made a long-lived session grow with all live traffic across
+	// all channels, which dominated the Web worker's heap.
 	rumor      nostr.Event
 	wrapAuthor nostr.PubKey
 	at         wire.Millis
@@ -3823,8 +3827,21 @@ func (s *Session) recordShownLocked(channelID [32]byte, rumor nostr.Event) {
 	if rumor.Kind != s.client.chatKind() && rumor.Kind != DefaultThreadKind {
 		return
 	}
+	// Only a restricted Channel's Writers ledger can take a shown post back.
+	// An open Channel has no ledger, so WriterPostStands stands every post, and
+	// a later ledger does not reach back past its first writer window. Skip
+	// those posts instead of retaining the whole live view of an open community.
+	if _, restricted := s.state.Writers[channelID]; !restricted {
+		return
+	}
+	kept := nostr.Event{PubKey: rumor.PubKey}
+	for _, name := range [...]string{"wepoch", "wcert"} {
+		if tag := rumor.Tags.Find(name); tag != nil {
+			kept.Tags = append(kept.Tags, tag)
+		}
+	}
 	s.shownPosts[rumor.ID] = shownPost{
-		channel: channelID, rumor: rumor,
+		channel: channelID, rumor: kept,
 		wrapAuthor: s.heldWrapAuthor, at: rumorMillis(rumor),
 	}
 }
@@ -3836,6 +3853,14 @@ func (s *Session) rejudgeShownPostsLocked() {
 	for id, shown := range s.shownPosts {
 		ch, ok := s.channels[shown.channel]
 		if !ok {
+			// A deleted Channel can never retract again; drop its entry rather
+			// than retaining it for the rest of the session.
+			delete(s.shownPosts, id)
+			continue
+		}
+		if _, restricted := s.state.Writers[shown.channel]; !restricted {
+			// The ledger was retired: nothing can take these posts back.
+			delete(s.shownPosts, id)
 			continue
 		}
 		keys, err := community.ChatKeys(s.access, ch)

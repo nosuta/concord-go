@@ -246,6 +246,18 @@ func shortNpub(pk nostr.PubKey) string {
 // storeProfileLocked caches a profile, refreshes its index entries, and moves
 // it to the front of the LRU. Callers must hold profileMu.
 func (c *Client) storeProfileLocked(pk nostr.PubKey, profile Profile, at time.Time) {
+	// raw is the full kind-0 JSON. Only the client's own accounts can republish
+	// it (ProfilePublish merges unknown fields), so retaining it for every
+	// cached author would duplicate the profile body and can dominate the Web
+	// worker's heap with a large profile cache.
+	if profile.raw != "" {
+		c.mu.RLock()
+		_, own := c.accounts[pk]
+		c.mu.RUnlock()
+		if !own {
+			profile.raw = ""
+		}
+	}
 	c.profileCache[pk] = profileCacheEntry{profile: profile, at: at}
 	if node, ok := c.profileNodes[pk]; ok {
 		c.profileLRU.MoveToFront(node)

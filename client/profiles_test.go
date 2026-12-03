@@ -140,6 +140,40 @@ func TestFetchProfilesParsesNewest(t *testing.T) {
 	}
 }
 
+// TestProfileCacheDropsRawForOtherAuthors guards the Web heap: a cached
+// profile keeps the full kind-0 JSON only when the client owns the key and may
+// republish it. Other authors' raw bodies would double every profile's memory.
+func TestProfileCacheDropsRawForOtherAuthors(t *testing.T) {
+	pool := newFakePool()
+	ctx := context.Background()
+	me := nostr.SecretKey{30}
+	other := nostr.SecretKey{31}
+	pool.store(
+		profileEvent(t, me, map[string]string{"name": "me", "about": "my bio"}, nostr.Timestamp(10)),
+		profileEvent(t, other, map[string]string{"name": "other", "about": "their bio"}, nostr.Timestamp(10)),
+	)
+	c, err := New(Config{Pool: pool, Relays: []string{"wss://relay.example"}})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	if _, err := c.AddAccount(me); err != nil {
+		t.Fatalf("add account: %v", err)
+	}
+	if _, err := c.FetchProfiles(ctx, []nostr.PubKey{me.Public(), other.Public()}); err != nil {
+		t.Fatalf("fetch profiles: %v", err)
+	}
+	c.profileMu.Lock()
+	mine := c.profileCache[me.Public()].profile.raw
+	theirs := c.profileCache[other.Public()].profile.raw
+	c.profileMu.Unlock()
+	if mine == "" {
+		t.Error("own account lost the raw profile body needed for republishing")
+	}
+	if theirs != "" {
+		t.Error("other author retained the raw profile body")
+	}
+}
+
 // profileEventContent builds and signs a kind-0 metadata event from a raw JSON
 // body, so a test can use non-string fields (e.g. the NIP-24 "bot" flag).
 func profileEventContent(t *testing.T, sk nostr.SecretKey, content string, createdAt nostr.Timestamp) nostr.Event {

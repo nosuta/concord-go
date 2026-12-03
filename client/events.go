@@ -362,6 +362,19 @@ func (b *Bus) SubscriberCount() int {
 	return len(b.subs)
 }
 
+// BufferedEvents reports how many events are waiting in subscriber buffers.
+// With few subscribers a large value means a slow or leaked stream is holding
+// events that a smaller buffer would have dropped.
+func (b *Bus) BufferedEvents() int {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	n := 0
+	for sub := range b.subs {
+		n += len(sub.ch)
+	}
+	return n
+}
+
 // ResetDropped clears the drop count. A frontend calls it once it has
 // recovered the missed state (an explicit sync), so the warning badge reflects
 // drops since the last recovery rather than every drop since startup.

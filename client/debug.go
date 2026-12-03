@@ -8,6 +8,7 @@ import "encoding/hex"
 type ClientDebugStats struct {
 	Sessions          int
 	Subscribers       int
+	BufferedEvents    int
 	Profiles          int
 	ProfileFieldBytes int
 	ProfileRawBytes   int
@@ -23,6 +24,7 @@ func (c *Client) ClientDebugStats() ClientDebugStats {
 	stats.Sessions = len(c.sessions)
 	c.mu.RUnlock()
 	stats.Subscribers = c.bus.SubscriberCount()
+	stats.BufferedEvents = c.bus.BufferedEvents()
 
 	c.profileMu.Lock()
 	stats.Profiles = len(c.profileCache)

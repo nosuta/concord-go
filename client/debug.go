@@ -2,6 +2,45 @@ package client
 
 import "encoding/hex"
 
+// ClientDebugStats is a diagnostic snapshot of the client-level caches. It
+// exists to attribute a large Web worker heap that the per-session maps do not
+// explain.
+type ClientDebugStats struct {
+	Sessions          int
+	Subscribers       int
+	Profiles          int
+	ProfileFieldBytes int
+	ProfileRawBytes   int
+	ProfileNodes      int
+	RelayLists        int
+	DMRelayLists      int
+}
+
+// ClientDebugStats snapshots the client-level caches.
+func (c *Client) ClientDebugStats() ClientDebugStats {
+	var stats ClientDebugStats
+	c.mu.RLock()
+	stats.Sessions = len(c.sessions)
+	c.mu.RUnlock()
+	stats.Subscribers = c.bus.SubscriberCount()
+
+	c.profileMu.Lock()
+	stats.Profiles = len(c.profileCache)
+	for _, entry := range c.profileCache {
+		p := entry.profile
+		stats.ProfileFieldBytes += len(p.Name) + len(p.DisplayName) + len(p.About) + len(p.Picture) + len(p.NIP05)
+		stats.ProfileRawBytes += len(p.raw)
+	}
+	stats.ProfileNodes = len(c.profileNodes)
+	c.profileMu.Unlock()
+
+	c.relayMu.Lock()
+	stats.RelayLists = len(c.relayCache)
+	stats.DMRelayLists = len(c.dmRelayCache)
+	c.relayMu.Unlock()
+	return stats
+}
+
 // SessionDebugStats is a diagnostic snapshot of one session's in-memory
 // caches. It exists to investigate Web heap growth; the counts are not
 // protocol data and may change between releases.

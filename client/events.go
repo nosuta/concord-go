@@ -354,6 +354,14 @@ func (b *Bus) Dropped() uint64 {
 	return b.dropped
 }
 
+// SubscriberCount reports how many live subscriptions the bus holds. It is a
+// diagnostic for a frontend that may be leaking streams.
+func (b *Bus) SubscriberCount() int {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return len(b.subs)
+}
+
 // ResetDropped clears the drop count. A frontend calls it once it has
 // recovered the missed state (an explicit sync), so the warning badge reflects
 // drops since the last recovery rather than every drop since startup.

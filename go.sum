@@ -83,8 +83,8 @@ github.com/modern-go/reflect2 v1.0.2 h1:xBagoLtFs94CBntxluKeaWgTMpvLxC4ur3nMaC9G
 github.com/modern-go/reflect2 v1.0.2/go.mod h1:yWuevngMOJpCy52FWWMvUC8ws7m/LJsjYzDa0/r8luk=
 github.com/ncruces/go-strftime v0.1.9 h1:bY0MQC28UADQmHmaF5dgpLmImcShSi2kHU9XLdhx/f4=
 github.com/ncruces/go-strftime v0.1.9/go.mod h1:Fwc5htZGVVkseilnfgOVb9mKy6w1naJmn9CehxcKcls=
-github.com/nosuta/nostr v0.3.5 h1:c1qf+zhCEw3izcOkn90DhLukLcdOZarvX5tKPmtqwRE=
-github.com/nosuta/nostr v0.3.5/go.mod h1:rz0kbJX/AWGyDJfKlkDHTCvdNum1QRlvQE+JqYXM4s8=
+github.com/nosuta/nostr v0.3.6 h1:mHUqk0oy6W/XaQo2pSko10UIb5kEwuCiZ9XjYXHdhx8=
+github.com/nosuta/nostr v0.3.6/go.mod h1:rz0kbJX/AWGyDJfKlkDHTCvdNum1QRlvQE+JqYXM4s8=
 github.com/nxadm/tail v1.4.4/go.mod h1:kenIhsEOeOJmVchQTgglprH7qJGnHDVpk1VPCcaMI8A=
 github.com/onsi/ginkgo v1.6.0/go.mod h1:lLunBs/Ym6LB5Z9jYTR76FiuTmxDTDusOGeTQH+WWjE=
 github.com/onsi/ginkgo v1.7.0/go.mod h1:lLunBs/Ym6LB5Z9jYTR76FiuTmxDTDusOGeTQH+WWjE=

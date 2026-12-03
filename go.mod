@@ -4,7 +4,7 @@ go 1.26.0
 
 require (
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.0
-	github.com/nosuta/nostr v0.3.5
+	github.com/nosuta/nostr v0.3.6
 	golang.org/x/crypto v0.57.0
 	modernc.org/sqlite v1.33.1
 	roci.dev/fracdex v0.0.0-20241211175510-82d7df79e312

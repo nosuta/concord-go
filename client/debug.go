@@ -23,6 +23,17 @@ type SessionDebugStats struct {
 	Presence         int
 	Editions         int
 	GroupedMembers   int
+	StateEntities    int
+	StateEditions    int
+	StateContent     int
+	StateRumor       int
+	StateTags        int
+	GuestStates      int
+	GuestGrantChains int
+	GuestEditions    int
+	GuestContent     int
+	GuestRumor       int
+	GuestTags        int
 }
 
 // DebugStats returns per-session diagnostics for every open session.
@@ -65,5 +76,17 @@ func (s *Session) DebugStats() SessionDebugStats {
 			stats.Editions += len(events)
 		}
 	}
+	state := s.state.DebugStats()
+	stats.StateEntities = state.FoldEntities
+	stats.StateEditions = state.FoldEditions
+	stats.StateContent = state.FoldContentBytes
+	stats.StateRumor = state.FoldRumorBytes
+	stats.StateTags = state.FoldTagBytes
+	stats.GuestStates = state.GuestStates
+	stats.GuestGrantChains = state.GuestGrantChains
+	stats.GuestEditions = state.GuestGrantEditions
+	stats.GuestContent = state.GuestContentBytes
+	stats.GuestRumor = state.GuestRumorBytes
+	stats.GuestTags = state.GuestTagBytes
 	return stats
 }

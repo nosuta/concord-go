@@ -212,6 +212,15 @@ func (s *Session) CommunityID() [32]byte { return s.communityID }
 // Account returns the local account whose key signs this session's writes.
 func (s *Session) Account() nostr.PubKey { return s.account }
 
+// Running reports whether the session's live Run loop is active. A frontend
+// timer that probes unread tails can skip a running session: its subscriptions
+// already fold new wraps as they arrive.
+func (s *Session) Running() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.running
+}
+
 // ChatKind returns the rumor kind this session's top-level chat messages use
 // (Config.ChatKind, defaulting to kind 9). Threaded replies use
 // DefaultThreadKind regardless.

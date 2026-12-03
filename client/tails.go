@@ -61,6 +61,17 @@ func (s *Session) SyncChatTails(ctx context.Context, limit int) (int, error) {
 		})
 		channelOf[sc.address] = sc.channel
 	}
+	// A timer-driven probe used to re-fetch the newestLimit wraps of every
+	// channel every tick even when the store already had them. When every
+	// channel has a cached newest timestamp, bound the shared filter there (with
+	// a small overlap for same-second late wraps) so relays return only what is
+	// genuinely new. Filters must share Since to still coalesce into one
+	// request, so one un-scanned channel keeps the unbounded fallback.
+	if since, ok := s.chatProbeSinceLocked(chat); ok {
+		for i := range filters {
+			filters[i].Since = since
+		}
+	}
 
 	var batch []store.Event
 	affected := make(map[[32]byte]struct{}, len(chat))
@@ -107,4 +118,36 @@ func (s *Session) SyncChatTails(ctx context.Context, limit int) (int, error) {
 	// channels that gained wraps must rescan.
 	s.forgetLatest(ctx, affected)
 	return stored, nil
+}
+
+// chatProbeSinceLocked derives a common Since for the timer-driven tail probe.
+// It returns ok=false when any channel has no cached newest timestamp, because
+// a shared Since has to be safe for every filter in the coalesced request.
+func (s *Session) chatProbeSinceLocked(channels []planeScope) (nostr.Timestamp, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var since nostr.Timestamp
+	for _, sc := range channels {
+		entry, ok := s.latest[sc.channel]
+		if !ok || !entry.cached || entry.at <= 0 {
+			return 0, false
+		}
+		at := nostr.Timestamp(entry.at / 1000)
+		if since == 0 || at < since {
+			since = at
+		}
+	}
+	if since == 0 {
+		return 0, false
+	}
+	// Re-read a two-minute overlap so a wrap dated in the same second as the
+	// cached newest message is not skipped (relays filter with second
+	// precision, and clocks can land slightly behind).
+	const overlap = 120
+	if since > overlap {
+		since -= overlap
+	} else {
+		since = 1
+	}
+	return since, true
 }

@@ -991,6 +991,7 @@ func (e *env) invite(ctx context.Context, args []string) int {
 	refresh := fs.String("refresh", "", "refresh the link with this signer pubkey (hex)")
 	revoke := fs.String("revoke", "", "revoke the link with this signer pubkey (hex)")
 	forget := fs.String("forget", "", "remove this signer from the Registry when its secret is lost (orphan)")
+	prune := fs.Bool("prune", false, "retire this community's expired links and drop them from the Registry")
 	rotate := fs.Bool("rotate", true, "on revoke, rotate the keys of private channels the link vended (--rotate=false to keep them)")
 	var channels stringList
 	fs.Var(&channels, "channel", "private channel id (hex) whose key the link vends; repeatable; none = public channels only")
@@ -1010,6 +1011,8 @@ func (e *env) invite(ctx context.Context, args []string) int {
 		return e.revokeInvite(ctx, session, *revoke, *rotate)
 	case *forget != "":
 		return e.forgetInvite(ctx, session, *forget)
+	case *prune:
+		return e.pruneInvites(ctx, session)
 	}
 	selected := make([][32]byte, 0, len(channels))
 	for _, raw := range channels {
@@ -1203,6 +1206,32 @@ func (e *env) revokeInvite(ctx context.Context, session *client.Session, signerH
 // forgetInvite removes an orphaned signer from this account's Registry when the
 // link's secret is gone. The bundle itself cannot be revoked; forgetting stops
 // the stale entry from keeping the Community Public.
+// pruneInvites retires this community's expired links. Expiry refuses new
+// joins, but the Registry still lists the signer, so the Community would keep
+// reading as Public until the link is pruned.
+func (e *env) pruneInvites(ctx context.Context, session *client.Session) int {
+	result, err := session.PruneExpiredInvites(ctx, e.client.Now())
+	if err != nil {
+		return e.fail("invite", err)
+	}
+	if len(result.Pruned) == 0 {
+		fmt.Fprintln(e.stdout, "no expired links")
+		return 0
+	}
+	for _, signer := range result.Pruned {
+		if failure := result.RegistryFailed[signer]; failure != nil {
+			fmt.Fprintf(e.stderr, "pruned locally, registry update failed: %s: %v\n",
+				signer.Hex(), failure)
+			continue
+		}
+		fmt.Fprintf(e.stdout, "pruned: %s\n", signer.Hex())
+	}
+	if result.DiscoverUnlisted > 0 {
+		fmt.Fprintf(e.stdout, "unlisted: %d\n", result.DiscoverUnlisted)
+	}
+	return 0
+}
+
 func (e *env) forgetInvite(ctx context.Context, session *client.Session, signerHex string) int {
 	signer, err := nostr.PubKeyFromHex(strings.TrimSpace(signerHex))
 	if err != nil {

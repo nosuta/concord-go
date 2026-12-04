@@ -348,6 +348,18 @@ concord-cli invite --community aeb5...6287 --forget 5a9b...
 The bundle itself cannot be revoked without its signer secret; a severing
 Refounding or channel-key rotation is what retires its keys.
 
+An expired link still appears in `--list` with `state=expired`, and its signer
+stays in the Registry, so the Community keeps reading as Public after the link
+has stopped accepting joins. `--prune` retires every expired link for the
+Community: it tombstones the token, drops the local entry, removes the signer
+from the Registry, and deletes any Discover listing the link carried. It is a
+manual step, so the creator can inspect the expired link first.
+
+```sh
+concord-cli invite --community aeb5...6287 --prune
+# pruned: 7d1e...
+```
+
 ### `join`
 
 Join a community. The preferred form resolves a shareable invite link: the CLI

@@ -329,6 +329,135 @@ func (s *Session) ForgetInviteLink(ctx context.Context, linkSigner nostr.PubKey,
 	return s.updateRegistry(ctx, linkSigner, false, ts)
 }
 
+// PruneExpiredResult reports what PruneExpiredInvites retired.
+type PruneExpiredResult struct {
+	// Pruned lists the expired link signers that were tombstoned locally and
+	// dropped from this account's Invite List.
+	Pruned []nostr.PubKey
+	// RegistryFailed maps a pruned signer whose Registry entry could not be
+	// removed. Its token is gone, so it now appears as an orphan and
+	// ForgetInviteLink can retry the cleanup.
+	RegistryFailed map[nostr.PubKey]error
+	// DiscoverUnlisted counts this account's Discover announcements deleted
+	// because they carried a pruned link.
+	DiscoverUnlisted int
+}
+
+// PruneExpiredInvites retires this community's expired links (CORD-05 §4): it
+// tombstones each token, drops it from the Invite List so a later merge cannot
+// resurrect it, and removes its signer from this account's Registry so the
+// link stops keeping the Community Public. Expiry only refuses new joins; the
+// Registry carries signers, not deadlines, so without this the Public state
+// would outlive the link. It is manual housekeeping: nothing calls it
+// automatically, so a creator can still inspect an expired link first.
+func (s *Session) PruneExpiredInvites(ctx context.Context, at wire.Millis) (*PruneExpiredResult, error) {
+	now := int64(at)
+	if now == 0 {
+		now = int64(s.client.Now())
+	}
+	ts, err := timestamp(wire.Millis(now))
+	if err != nil {
+		return nil, err
+	}
+	list, err := s.client.LoadInviteList(ctx, s.account)
+	if err != nil {
+		return nil, err
+	}
+	result := &PruneExpiredResult{}
+	var expired []invite.InviteEntry
+	for _, entry := range list.Entries {
+		if entry.CommunityID != s.communityID || entry.ExpiresAt == 0 || now < entry.ExpiresAt {
+			continue
+		}
+		if _, live := list.Find(entry.Token); !live {
+			continue // an older tombstone already retired it
+		}
+		expired = append(expired, entry)
+	}
+	if len(expired) == 0 {
+		return result, nil
+	}
+	// Retire every token in one list edition: a tombstone beats an entry, so a
+	// stale copy merged later cannot bring an expired link back.
+	for _, entry := range expired {
+		list.Revoke(entry.Token, entry.CommunityID)
+	}
+	kept := list.Entries[:0]
+	for _, entry := range list.Entries {
+		isExpired := entry.CommunityID == s.communityID &&
+			entry.ExpiresAt != 0 && now >= entry.ExpiresAt
+		if isExpired {
+			result.Pruned = append(result.Pruned, entry.SignerSK.Public())
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	list.Entries = kept
+	if err := s.client.SaveInviteList(ctx, s.account, list); err != nil {
+		return nil, err
+	}
+	if err := s.removeRegistryLinks(ctx, result.Pruned, ts); err != nil {
+		// The local retire already landed, so the links are gone from the
+		// creator's list. Their Registry entries now show as orphans and can be
+		// forgotten individually once the relay problem clears.
+		result.RegistryFailed = make(map[nostr.PubKey]error, len(result.Pruned))
+		for _, signer := range result.Pruned {
+			result.RegistryFailed[signer] = err
+		}
+	}
+	// A public Discover listing for an expired link only resolves to a dead
+	// bundle; remove it rather than leave a directory entry. Best effort: the
+	// prune itself already landed.
+	if s.client.cfg.Pool != nil && len(s.client.cfg.Relays) > 0 {
+		removed, err := s.client.RemoveDiscoverListingsForLinks(ctx, s.account, result.Pruned, wire.Millis(now))
+		if err != nil {
+			s.emitError("discover-unlist", err)
+		} else {
+			result.DiscoverUnlisted = removed
+		}
+	}
+	return result, nil
+}
+
+// removeRegistryLinks republishes this account's Invite-link Registry without
+// the given signers in one edition, so batch pruning costs one relay round
+// trip. Signers already absent are ignored.
+func (s *Session) removeRegistryLinks(ctx context.Context, signers []nostr.PubKey, ts nostr.Timestamp) error {
+	if len(signers) == 0 {
+		return nil
+	}
+	drop := make(map[nostr.PubKey]struct{}, len(signers))
+	for _, signer := range signers {
+		drop[signer] = struct{}{}
+	}
+	eid := community.InviteRegistryLocator(s.communityID, s.account)
+	s.mu.Lock()
+	head, hash, ok := s.state.Fold.Head(eid)
+	current := s.state.Registry[eid]
+	vac := s.controlVac()
+	s.mu.Unlock()
+	if s.account != s.access.Identity.Owner && vac == nil {
+		return ErrNotStaff
+	}
+	links := make([]nostr.PubKey, 0, len(current.LinkSigners))
+	changed := false
+	for _, existing := range current.LinkSigners {
+		if _, gone := drop[existing]; gone {
+			changed = true
+			continue
+		}
+		links = append(links, existing)
+	}
+	if !changed {
+		return nil
+	}
+	version, prev := uint64(1), (*[32]byte)(nil)
+	if ok {
+		version, prev = head.Version+1, &hash
+	}
+	return s.publishInviteRegistry(ctx, links, version, prev, vac, ts)
+}
+
 // RefreshInvite re-seals a minted link's bundle at its existing coordinate
 // with the session's current access and epoch (CORD-05 §2). The token and link
 // signer are unchanged, so the URL already shared keeps working across a

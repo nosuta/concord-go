@@ -158,6 +158,25 @@ func TestOfflineFlow(t *testing.T) {
 	if !strings.Contains(refreshed, "epoch: 1") {
 		t.Fatalf("invite --refresh = %q", refreshed)
 	}
+
+	// An expired link stops accepting joins but stays in the Registry, so
+	// --prune is what retires it locally and clears the stale Public state.
+	expiredOut := runOK("invite", "--community", communityID, "--expires", "1000")
+	expiredSigner := fieldValue(expiredOut, "signer: ")
+	pruned := runOK("invite", "--community", communityID, "--prune")
+	if !strings.Contains(pruned, "pruned: "+expiredSigner) {
+		t.Fatalf("invite --prune = %q, want the expired signer", pruned)
+	}
+	if listed = runOK("invite", "--community", communityID, "--list"); strings.Contains(listed, expiredSigner) {
+		t.Fatalf("pruned link still listed: %q", listed)
+	}
+	if !strings.Contains(listed, signer) {
+		t.Fatalf("prune dropped the live link: %q", listed)
+	}
+	if again := runOK("invite", "--community", communityID, "--prune"); !strings.Contains(again, "no expired links") {
+		t.Fatalf("second invite --prune = %q", again)
+	}
+
 	runOK("invite", "--community", communityID, "--revoke", signer)
 	if listed = runOK("invite", "--community", communityID, "--list"); strings.Contains(listed, signer) {
 		t.Fatalf("revoked link still listed: %q", listed)

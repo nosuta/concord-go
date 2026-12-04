@@ -58,6 +58,113 @@ func TestCreateInviteIsPublicAndRevocable(t *testing.T) {
 	}
 }
 
+// TestPruneExpiredInvitesRetiresOnlyExpiredLinks covers the manual cleanup:
+// an expired link leaves the Invite List and the Registry, while a live
+// sibling keeps the community Public.
+func TestPruneExpiredInvitesRetiresOnlyExpiredLinks(t *testing.T) {
+	ctx := context.Background()
+	pool := newFakePool()
+	mem := store.NewMemStore()
+	t.Cleanup(func() { _ = mem.Close() })
+	relays := []string{"wss://relay.example"}
+	c, err := New(Config{Pool: pool, Store: mem, Relays: relays})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	owner, _ := c.AddAccount(nostr.SecretKey{4})
+	session, err := c.CreateCommunity(owner, CommunityOptions{Relays: relays})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	expired, err := session.CreateInvite(ctx, InviteOptions{
+		Label:     "old",
+		ExpiresAt: 1_700_000_000_500,
+	}, 1_700_000_000_000)
+	if err != nil {
+		t.Fatalf("create expired invite: %v", err)
+	}
+	live, err := session.CreateInvite(ctx, InviteOptions{
+		Label:     "new",
+		ExpiresAt: 1_800_000_000_000,
+	}, 1_700_000_000_000)
+	if err != nil {
+		t.Fatalf("create live invite: %v", err)
+	}
+
+	result, err := session.PruneExpiredInvites(ctx, 1_700_000_001_000)
+	if err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+	if len(result.Pruned) != 1 || result.Pruned[0] != expired.LinkSigner.Public() {
+		t.Fatalf("pruned = %v, want the expired signer", result.Pruned)
+	}
+	if len(result.RegistryFailed) != 0 {
+		t.Fatalf("registry failures = %v", result.RegistryFailed)
+	}
+	if !session.IsPublic() {
+		t.Fatal("the live sibling must keep the community Public")
+	}
+	list, err := c.LoadInviteList(ctx, owner)
+	if err != nil {
+		t.Fatalf("load list: %v", err)
+	}
+	if len(list.Entries) != 1 || list.Entries[0].Token != live.Token {
+		t.Fatalf("entries after prune = %+v, want only the live link", list.Entries)
+	}
+	if len(list.Tombstones) != 1 || list.Tombstones[0].Token != expired.Token {
+		t.Fatalf("tombstones after prune = %+v", list.Tombstones)
+	}
+	for _, link := range session.InviteLinksByCreator() {
+		if link.Signer == expired.LinkSigner.Public() {
+			t.Fatal("an expired signer is still in the Registry")
+		}
+	}
+
+	// A second pass has nothing left to retire.
+	again, err := session.PruneExpiredInvites(ctx, 1_700_000_002_000)
+	if err != nil {
+		t.Fatalf("second prune: %v", err)
+	}
+	if len(again.Pruned) != 0 {
+		t.Fatalf("second prune retired %v", again.Pruned)
+	}
+}
+
+// TestPruneExpiredInvitesClearsPublicState covers the only-link case: expiry
+// alone never changes the Registry, so pruning is what stops a dead link from
+// keeping the community Public.
+func TestPruneExpiredInvitesClearsPublicState(t *testing.T) {
+	ctx := context.Background()
+	pool := newFakePool()
+	mem := store.NewMemStore()
+	t.Cleanup(func() { _ = mem.Close() })
+	relays := []string{"wss://relay.example"}
+	c, err := New(Config{Pool: pool, Store: mem, Relays: relays})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	owner, _ := c.AddAccount(nostr.SecretKey{5})
+	session, err := c.CreateCommunity(owner, CommunityOptions{Relays: relays})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if _, err := session.CreateInvite(ctx, InviteOptions{
+		Label:     "old",
+		ExpiresAt: 1_700_000_000_500,
+	}, 1_700_000_000_000); err != nil {
+		t.Fatalf("create expired invite: %v", err)
+	}
+	if !session.IsPublic() {
+		t.Fatal("the expired link should still read as Public before pruning")
+	}
+	if _, err := session.PruneExpiredInvites(ctx, 1_700_000_001_000); err != nil {
+		t.Fatalf("prune: %v", err)
+	}
+	if session.IsPublic() {
+		t.Fatal("pruning the only expired link must clear Public")
+	}
+}
+
 // TestInviteListRecoversFromPublishedCopy covers a fresh device whose local
 // blob is missing: the NIP-44-to-self kind-13303 copy on the relays rebuilds
 // the link token and signer secret.

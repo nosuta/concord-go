@@ -280,6 +280,11 @@ func TestDirectInviteReceivedAndJoined(t *testing.T) {
 	if got.ID != hex.EncodeToString(communityID[:]) {
 		t.Fatalf("direct invite id = %s", got.ID)
 	}
+	// The Inbox renders the community name and icon from the locally held
+	// bundle, without a network round-trip.
+	if got.Name != "Testville" {
+		t.Fatalf("direct invite preview name = %q, want Testville", got.Name)
+	}
 
 	if _, err := c.JoinReceivedInvite(ctx, recipient, got.ID, c.Now()); err != nil {
 		t.Fatalf("JoinReceivedInvite: %v", err)

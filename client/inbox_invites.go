@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/nosuta/concord-go/pkg/community"
 	"github.com/nosuta/concord-go/pkg/invite"
 	"github.com/nosuta/concord-go/pkg/wire"
 	"github.com/nosuta/nostr"
@@ -42,6 +43,16 @@ type ReceivedInvite struct {
 	At wire.Millis
 	// Handled is true once the user opened or joined the invite.
 	Handled bool
+	// Name/Label/Description/Icon/Banner/ExpiresAt are the community preview
+	// captured from a Direct Invite's bundled metadata. They stay empty for a
+	// link invite, whose bundle is encrypted behind the link token and only
+	// reachable over the network.
+	Name        string
+	Label       string
+	Description string
+	Icon        *community.MediaPointer
+	Banner      *community.MediaPointer
+	ExpiresAt   int64
 	// Direct carries the bundle of a direct invite (nil for a link invite). It
 	// is never sent to a frontend: JoinReceivedInvite uses it in-process.
 	Direct *invite.Bundle
@@ -49,17 +60,25 @@ type ReceivedInvite struct {
 
 // receivedInviteRecord is the persisted form of one received invite.
 type receivedInviteRecord struct {
-	ID       string          `json:"id,omitempty"`
-	Kind     string          `json:"kind,omitempty"`
-	Link     string          `json:"link,omitempty"`
-	Locator  string          `json:"locator,omitempty"`
-	Fragment string          `json:"fragment,omitempty"`
-	Signer   string          `json:"signer,omitempty"`
-	Relays   []string        `json:"relays,omitempty"`
-	From     string          `json:"from,omitempty"`
-	At       int64           `json:"at"`
-	Handled  bool            `json:"handled,omitempty"`
-	Bundle   json.RawMessage `json:"bundle,omitempty"`
+	ID       string   `json:"id,omitempty"`
+	Kind     string   `json:"kind,omitempty"`
+	Link     string   `json:"link,omitempty"`
+	Locator  string   `json:"locator,omitempty"`
+	Fragment string   `json:"fragment,omitempty"`
+	Signer   string   `json:"signer,omitempty"`
+	Relays   []string `json:"relays,omitempty"`
+	From     string   `json:"from,omitempty"`
+	At       int64    `json:"at"`
+	Handled  bool     `json:"handled,omitempty"`
+	// Preview fields mirror a Direct Invite's bundled metadata so ListInvites
+	// can show the community name and icon without touching the network.
+	Name        string                  `json:"name,omitempty"`
+	Label       string                  `json:"label,omitempty"`
+	Description string                  `json:"description,omitempty"`
+	Icon        *community.MediaPointer `json:"icon,omitempty"`
+	Banner      *community.MediaPointer `json:"banner,omitempty"`
+	ExpiresAt   int64                   `json:"expires_at,omitempty"`
+	Bundle      json.RawMessage         `json:"bundle,omitempty"`
 }
 
 // InviteLinks extracts the invite links embedded in arbitrary message text. It
@@ -207,19 +226,42 @@ func (c *Client) recordReceivedDirectInvite(ctx context.Context, account, invite
 				records[i].At = int64(at)
 				records[i].From = inviter.Hex()
 				records[i].Bundle = encoded
+				setDirectInvitePreview(&records[i], bundle)
 				return c.saveReceivedInvites(ctx, account, records)
 			}
 			return nil
 		}
 	}
-	records = append(records, receivedInviteRecord{
+	record := receivedInviteRecord{
 		ID:     id,
 		Kind:   InviteKindDirect,
 		From:   inviter.Hex(),
 		At:     int64(at),
 		Bundle: encoded,
-	})
+	}
+	setDirectInvitePreview(&record, bundle)
+	records = append(records, record)
 	return c.saveReceivedInvites(ctx, account, records)
+}
+
+// setDirectInvitePreview copies a Direct Invite bundle's metadata into the
+// record so the Inbox can render the community name and icon without resolving
+// anything. The pointers are cloned: the record outlives the decoded bundle.
+func setDirectInvitePreview(rec *receivedInviteRecord, bundle invite.Bundle) {
+	rec.Name = bundle.Name
+	rec.Label = bundle.Label
+	rec.Description = bundle.Description
+	rec.Icon = cloneMediaPointer(bundle.Icon)
+	rec.Banner = cloneMediaPointer(bundle.Banner)
+	rec.ExpiresAt = bundle.ExpiresAt
+}
+
+func cloneMediaPointer(p *community.MediaPointer) *community.MediaPointer {
+	if p == nil {
+		return nil
+	}
+	copied := *p
+	return &copied
 }
 
 // ReceivedInvites returns the account's received invites, newest first.
@@ -253,16 +295,22 @@ func (c *Client) ReceivedInvites(ctx context.Context, account nostr.PubKey) ([]R
 			}
 		}
 		inv := ReceivedInvite{
-			ID:       id,
-			Kind:     kind,
-			Link:     rec.Link,
-			Locator:  rec.Locator,
-			Fragment: rec.Fragment,
-			Signer:   signer,
-			Relays:   rec.Relays,
-			From:     from,
-			At:       wire.Millis(rec.At),
-			Handled:  rec.Handled,
+			ID:          id,
+			Kind:        kind,
+			Link:        rec.Link,
+			Locator:     rec.Locator,
+			Fragment:    rec.Fragment,
+			Signer:      signer,
+			Relays:      rec.Relays,
+			From:        from,
+			At:          wire.Millis(rec.At),
+			Handled:     rec.Handled,
+			Name:        rec.Name,
+			Label:       rec.Label,
+			Description: rec.Description,
+			Icon:        cloneMediaPointer(rec.Icon),
+			Banner:      cloneMediaPointer(rec.Banner),
+			ExpiresAt:   rec.ExpiresAt,
 		}
 		if kind == InviteKindDirect && len(rec.Bundle) > 0 {
 			var bundle invite.Bundle
@@ -270,6 +318,16 @@ func (c *Client) ReceivedInvites(ctx context.Context, account nostr.PubKey) ([]R
 				continue
 			}
 			inv.Direct = &bundle
+			// Records written before the preview fields existed still carry the
+			// bundle, so derive the preview on read.
+			if inv.Name == "" {
+				inv.Name = bundle.Name
+				inv.Label = bundle.Label
+				inv.Description = bundle.Description
+				inv.Icon = cloneMediaPointer(bundle.Icon)
+				inv.Banner = cloneMediaPointer(bundle.Banner)
+				inv.ExpiresAt = bundle.ExpiresAt
+			}
 		}
 		out = append(out, inv)
 	}

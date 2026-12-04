@@ -161,6 +161,11 @@ type memberState struct {
 	// snapshot marks secondhand seeding (never outranks a self-signed entry).
 	snapshot   bool
 	snapshotBy nostr.PubKey // honored only from the refounder of that epoch
+	// inviteCreator and inviteLabel echo the ["invite", creator, label] tag on
+	// a self-signed Join (CORD-05 §1). A zero creator means the Join carried no
+	// attribution, and a Leave or Kick clears it with the rest of the state.
+	inviteCreator nostr.PubKey
+	inviteLabel   string
 }
 
 // Clock skew allowance: entries dated more than one hour ahead are dropped.
@@ -259,11 +264,33 @@ func (g *GuestbookFold) applyJoinLeave(rumor nostr.Event, t wire.Millis) error {
 		// 3306's content is the verb; anything else is malformed.
 		return nil
 	}
-	g.merge(rumor.PubKey, memberState{
-		present: content == "join",
-		time:    t,
-	}, t, rumor.ID)
+	st := memberState{present: content == "join", time: t}
+	if st.present {
+		st.inviteCreator, st.inviteLabel = joinAttribution(rumor.Tags)
+	}
+	g.merge(rumor.PubKey, st, t, rumor.ID)
 	return nil
+}
+
+// joinAttribution reads the optional Guestbook Join tag that echoes the invite
+// which let the member in: ["invite", creator npub hex, label] (CORD-05 §1).
+// A malformed tag is ignored rather than failing the join.
+func joinAttribution(tags nostr.Tags) (nostr.PubKey, string) {
+	for _, tag := range tags {
+		if len(tag) < 2 || tag[0] != "invite" {
+			continue
+		}
+		creator, err := nostr.PubKeyFromHex(tag[1])
+		if err != nil {
+			continue
+		}
+		label := ""
+		if len(tag) > 2 {
+			label = tag[2]
+		}
+		return creator, label
+	}
+	return nostr.PubKey{}, ""
 }
 
 func (g *GuestbookFold) applyKick(rumor nostr.Event, t wire.Millis) error {
@@ -397,6 +424,34 @@ func (g *GuestbookFold) Observe(pk nostr.PubKey, t wire.Millis) {
 		return
 	}
 	g.states[pk] = &memberEntry{state: memberState{present: true, time: t}}
+}
+
+// InviteAttribution is the invite a member's current Join echoed: the link's
+// creator and label (CORD-05 §1). The token is never part of the tag, so two
+// links of one creator that share a label are indistinguishable here.
+type InviteAttribution struct {
+	Creator nostr.PubKey
+	Label   string
+}
+
+// InviteAttributions returns the invite attribution of every currently present
+// member whose Join carried one, keyed by member. Observed authors and members
+// seeded from a Refounding snapshot have none.
+func (g *GuestbookFold) InviteAttributions() map[nostr.PubKey]InviteAttribution {
+	out := make(map[nostr.PubKey]InviteAttribution, len(g.states))
+	for pk, entry := range g.states {
+		if !entry.state.present || entry.state.inviteCreator == (nostr.PubKey{}) {
+			continue
+		}
+		if _, banned := g.banned[pk]; banned {
+			continue
+		}
+		out[pk] = InviteAttribution{
+			Creator: entry.state.inviteCreator,
+			Label:   entry.state.inviteLabel,
+		}
+	}
+	return out
 }
 
 // Memberlist returns the Complete Memberlist: the coalesced Guestbook,

@@ -88,6 +88,58 @@ func TestGuestbookCoalesce(t *testing.T) {
 	_ = bob
 }
 
+func TestGuestbookInviteAttribution(t *testing.T) {
+	owner := nostr.SecretKey{1}
+	access, err := NewAccess(owner.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	roster := NewRoster(access.Identity.ID, owner.Public())
+	now := wire.Millis(time.Now().UnixMilli())
+	g := NewGuestbookFold(now, roster, owner.Public())
+
+	creator := nostr.SecretKey{7}.Public()
+	alice := nostr.SecretKey{3}
+	bob := nostr.SecretKey{4}
+	carol := nostr.SecretKey{5}
+	inviteTag := nostr.Tag{"invite", creator.Hex(), "lobby"}
+
+	// Alice joins through the lobby link, Bob joins untagged, Carol is banned.
+	for _, e := range []nostr.Event{
+		gbRumor(t, alice, KindJoinLeave, "join", 100, 0, inviteTag),
+		gbRumor(t, bob, KindJoinLeave, "join", 100, 0),
+		gbRumor(t, carol, KindJoinLeave, "join", 100, 0, inviteTag),
+	} {
+		if err := g.Apply(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	g.SetBans(Banlist{Members: []nostr.PubKey{carol.Public()}})
+
+	got := g.InviteAttributions()
+	if len(got) != 1 {
+		t.Fatalf("attributions = %#v, want only Alice", got)
+	}
+	if attribution, ok := got[alice.Public()]; !ok || attribution.Creator != creator ||
+		attribution.Label != "lobby" {
+		t.Fatalf("alice attribution = %#v (ok=%v)", attribution, ok)
+	}
+
+	// A newer untagged join replaces the attribution, and a leave clears it.
+	if err := g.Apply(gbRumor(t, alice, KindJoinLeave, "leave", 200, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if got := g.InviteAttributions(); len(got) != 0 {
+		t.Fatalf("attribution survived a leave: %#v", got)
+	}
+	if err := g.Apply(gbRumor(t, alice, KindJoinLeave, "join", 300, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if got := g.InviteAttributions(); len(got) != 0 {
+		t.Fatalf("untagged rejoin kept a stale attribution: %#v", got)
+	}
+}
+
 func TestGuestbookKickAndBanAndFuture(t *testing.T) {
 	owner := nostr.SecretKey{1}
 	access, err := NewAccess(owner.Public())

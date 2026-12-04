@@ -137,6 +137,35 @@ func TestOfflineFlow(t *testing.T) {
 	if !strings.Contains(inviteOut, "link: https://app.example/invite/naddr1") {
 		t.Fatalf("invite lacks a shareable link: %q", inviteOut)
 	}
+	signer := fieldValue(inviteOut, "signer: ")
+	if len(signer) != 64 {
+		t.Fatalf("invite lacks a signer pubkey: %q", inviteOut)
+	}
+
+	// The minted link is persisted, so a later process can list it, refresh it
+	// in place, and revoke it without the signer secret ever leaving the store.
+	listed := runOK("invite", "--community", communityID, "--list")
+	if !strings.Contains(listed, signer) || !strings.Contains(listed, "epoch=1") {
+		t.Fatalf("invite --list = %q, want the minted link", listed)
+	}
+	refreshed := runOK("invite", "--community", communityID, "--refresh", signer)
+	if !strings.Contains(refreshed, "epoch: 1") {
+		t.Fatalf("invite --refresh = %q", refreshed)
+	}
+	runOK("invite", "--community", communityID, "--revoke", signer)
+	if listed = runOK("invite", "--community", communityID, "--list"); strings.Contains(listed, signer) {
+		t.Fatalf("revoked link still listed: %q", listed)
+	}
+}
+
+// fieldValue returns the text after prefix on the first matching line.
+func fieldValue(out, prefix string) string {
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, prefix) {
+			return strings.TrimSpace(strings.TrimPrefix(line, prefix))
+		}
+	}
+	return ""
 }
 
 func TestDiscoverOfflineRequiresRelays(t *testing.T) {

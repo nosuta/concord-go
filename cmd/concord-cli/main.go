@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -943,12 +944,23 @@ func (e *env) invite(ctx context.Context, args []string) int {
 	label := fs.String("label", "", "link label")
 	expires := fs.Int64("expires", 0, "expiry as unix milliseconds")
 	base := fs.String("base", "", "link base URL (adds a shareable <base>/invite/<naddr>#<fragment> line)")
+	list := fs.Bool("list", false, "list the links this account minted")
+	refresh := fs.String("refresh", "", "refresh the link with this signer pubkey (hex)")
+	revoke := fs.String("revoke", "", "revoke the link with this signer pubkey (hex)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 	session, err := e.sessionFor(ctx, *communityHex)
 	if err != nil {
 		return e.fail("invite", err)
+	}
+	switch {
+	case *list:
+		return e.listInvites(ctx, session)
+	case *refresh != "":
+		return e.refreshInvite(ctx, session, *refresh)
+	case *revoke != "":
+		return e.revokeInvite(ctx, session, *revoke)
 	}
 	created, err := session.CreateInvite(ctx, client.InviteOptions{Label: *label, ExpiresAt: *expires}, e.client.Now())
 	if err != nil {
@@ -961,11 +973,92 @@ func (e *env) invite(ctx context.Context, args []string) int {
 	fmt.Fprintf(e.stdout, "token: %s\n", hex.EncodeToString(created.Token[:]))
 	fmt.Fprintf(e.stdout, "locator: %s\n", created.Locator)
 	fmt.Fprintf(e.stdout, "fragment: %s\n", created.Fragment)
+	fmt.Fprintf(e.stdout, "signer: %s\n", created.LinkSigner.Public().Hex())
 	if *base != "" {
 		fmt.Fprintf(e.stdout, "link: %s\n", invite.Link(*base, created.LinkSigner.Public(), e.relays, created.Fragment))
 	}
 	fmt.Fprintf(e.stdout, "bundle-event: %s\n", eventJSON)
 	return 0
+}
+
+// listInvites prints this account's persisted links for the session's
+// community, newest first, with the epoch each was last sealed at. A link
+// behind the community's current epoch needs --refresh to keep carrying new
+// joiners (CORD-06 §3).
+func (e *env) listInvites(ctx context.Context, session *client.Session) int {
+	list, err := e.client.LoadInviteList(ctx, e.me)
+	if err != nil {
+		return e.fail("invite", err)
+	}
+	now := int64(e.client.Now())
+	epoch := session.Access().RootEpoch
+	var rows []invite.InviteEntry
+	for _, entry := range list.Entries {
+		if entry.CommunityID != session.CommunityID() {
+			continue
+		}
+		if _, ok := list.Find(entry.Token); !ok {
+			continue // tombstoned by an older list edition
+		}
+		rows = append(rows, entry)
+	}
+	sort.Slice(rows, func(i, j int) bool { return rows[i].CreatedAt > rows[j].CreatedAt })
+	for _, entry := range rows {
+		state := "live"
+		if entry.ExpiresAt != 0 && now >= entry.ExpiresAt {
+			state = "expired"
+		}
+		if entry.Epoch < epoch {
+			state += ", needs refresh"
+		}
+		label := entry.Label
+		if label == "" {
+			label = "-"
+		}
+		fmt.Fprintf(e.stdout, "%s %s epoch=%d state=%s\n", entry.SignerSK.Public().Hex(), label, entry.Epoch, state)
+	}
+	return 0
+}
+
+// refreshInvite re-seals a minted link at the current epoch. The URL does not
+// change, so it can be re-shared as-is.
+func (e *env) refreshInvite(ctx context.Context, session *client.Session, signerHex string) int {
+	signer, err := nostr.PubKeyFromHex(strings.TrimSpace(signerHex))
+	if err != nil {
+		return e.fail("invite", err)
+	}
+	refreshed, err := session.RefreshInvite(ctx, signer, e.client.Now())
+	if err != nil {
+		return e.fail("invite", err)
+	}
+	fmt.Fprintf(e.stdout, "signer: %s\n", signer.Hex())
+	fmt.Fprintf(e.stdout, "link: %s\n", refreshed.URL())
+	fmt.Fprintf(e.stdout, "epoch: %d\n", refreshed.Bundle.RootEpoch)
+	return 0
+}
+
+// revokeInvite tombstones a minted link, resolving its signer secret from the
+// persisted Invite List.
+func (e *env) revokeInvite(ctx context.Context, session *client.Session, signerHex string) int {
+	signer, err := nostr.PubKeyFromHex(strings.TrimSpace(signerHex))
+	if err != nil {
+		return e.fail("invite", err)
+	}
+	list, err := e.client.LoadInviteList(ctx, e.me)
+	if err != nil {
+		return e.fail("invite", err)
+	}
+	for _, entry := range list.Entries {
+		if entry.SignerSK.Public() != signer || entry.CommunityID != session.CommunityID() {
+			continue
+		}
+		if err := session.RevokeInvite(ctx, entry.SignerSK, e.client.Now()); err != nil {
+			return e.fail("invite", err)
+		}
+		fmt.Fprintf(e.stdout, "revoked: %s\n", signer.Hex())
+		return 0
+	}
+	return e.fail("invite", errors.New("no link with that signer in this account's invite list"))
 }
 
 func (e *env) join(ctx context.Context, args []string) int {

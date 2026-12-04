@@ -243,18 +243,36 @@ waiting for live events.
 
 ### `invite`
 
-Create an invite link and print the token, the shareable link fragment, and
-the encrypted bundle event JSON.
+Create an invite link and print the token, the shareable link fragment, the
+link signer pubkey, and the encrypted bundle event JSON.
 
 ```sh
 concord-cli invite --community aeb5...6287 --label lobby --expires 1900000000000
 # token: 9f2c...01ab
 # fragment: AQ...
+# signer: 7d1e...
 # bundle-event: {"id":"...","kind":33301,...}
 ```
 
 Share the `bundle-event` JSON file and the `token` with the joiner. The link
-signer secret is **not** printed; keep it to revoke the link later.
+signer secret is never printed or stored in the clear by the frontend: it goes
+into the account's Invite List, so the link can still be managed after a
+restart.
+
+```sh
+# List the links this account minted (newest first). A link whose epoch is
+# behind the community's current epoch needs --refresh before it can carry new
+# joiners across a Refounding.
+concord-cli invite --community aeb5...6287 --list
+# 7d1e... lobby epoch=0 state=live
+
+# Re-seal a link at the current epoch. The URL does not change, so a link
+# already shared keeps working after a Refounding (CORD-06 §3).
+concord-cli invite --community aeb5...6287 --refresh 7d1e...
+
+# Tombstone a link. A Severing Refounding does this automatically.
+concord-cli invite --community aeb5...6287 --revoke 7d1e...
+```
 
 ### `join`
 

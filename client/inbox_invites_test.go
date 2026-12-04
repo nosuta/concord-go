@@ -163,6 +163,23 @@ func TestSendDirectInviteRoundTrip(t *testing.T) {
 	if err := session.SendDirectInvite(ctx, recipient, InviteOptions{}, c.Now()); err != nil {
 		t.Fatalf("SendDirectInvite: %v", err)
 	}
+	sent, err := c.SentDirectInvites(ctx, owner)
+	if err != nil {
+		t.Fatalf("SentDirectInvites: %v", err)
+	}
+	if len(sent) != 1 || sent[0].Recipient != recipient || sent[0].Community != session.CommunityID() {
+		t.Fatalf("sent direct invites = %#v", sent)
+	}
+	// A re-send refreshes the row (new label) instead of duplicating it.
+	if err := session.SendDirectInvite(ctx, recipient, InviteOptions{Label: "again"}, c.Now()); err != nil {
+		t.Fatalf("re-send: %v", err)
+	}
+	if sent, err = c.SentDirectInvites(ctx, owner); err != nil {
+		t.Fatalf("SentDirectInvites after re-send: %v", err)
+	}
+	if len(sent) != 1 || sent[0].Label != "again" {
+		t.Fatalf("sent direct invites after re-send = %#v", sent)
+	}
 	var got ReceivedInvite
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {

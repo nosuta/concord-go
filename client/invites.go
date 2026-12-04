@@ -153,7 +153,25 @@ func (s *Session) SendDirectInvite(ctx context.Context, recipient nostr.PubKey, 
 	if len(relays) == 0 {
 		return ErrPeerNoDmRelays
 	}
-	return s.client.publishEventBestEffort(ctx, relays, wrap)
+	if err := s.client.publishEventBestEffort(ctx, relays, wrap); err != nil {
+		return err
+	}
+	atMillis := at
+	if atMillis == 0 {
+		atMillis = s.client.Now()
+	}
+	// A direct invite has no coordinate to revoke, so the local sent record is
+	// the only way to see or re-send it. Bookkeeping never fails the send.
+	if err := s.client.recordSentDirectInvite(ctx, s.account, SentDirectInvite{
+		Community: s.communityID,
+		Recipient: recipient,
+		Label:     opts.Label,
+		Channels:  opts.Channels,
+		At:        atMillis,
+	}); err != nil {
+		s.emitError("sent-invites", err)
+	}
+	return nil
 }
 
 // RevokeInvite publishes the tombstone for a link and drops it from the

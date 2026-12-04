@@ -264,7 +264,7 @@ restart.
 # behind the community's current epoch needs --refresh before it can carry new
 # joiners across a Refounding.
 concord-cli invite --community aeb5...6287 --list
-# 7d1e... lobby epoch=0 state=live
+# 7d1e... lobby epoch=0 created=1700000000000 state=live
 
 # Re-seal a link at the current epoch. The URL does not change, so a link
 # already shared keeps working after a Refounding (CORD-06 §3).

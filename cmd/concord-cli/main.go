@@ -1015,7 +1015,8 @@ func (e *env) listInvites(ctx context.Context, session *client.Session) int {
 		if label == "" {
 			label = "-"
 		}
-		fmt.Fprintf(e.stdout, "%s %s epoch=%d state=%s\n", entry.SignerSK.Public().Hex(), label, entry.Epoch, state)
+		fmt.Fprintf(e.stdout, "%s %s epoch=%d created=%d state=%s\n",
+			entry.SignerSK.Public().Hex(), label, entry.Epoch, entry.CreatedAt, state)
 	}
 	return 0
 }

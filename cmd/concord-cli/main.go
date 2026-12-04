@@ -1147,6 +1147,8 @@ func (e *env) discover(ctx context.Context, args []string) int {
 	limit := fs.Int("limit", client.DefaultDiscoverLimit, "maximum announcements to request per relay")
 	noResolve := fs.Bool("no-resolve", false, "list links only; do not fetch and decrypt bundles for names")
 	asJSON := fs.Bool("json", false, "emit a JSON array instead of tab-separated lines")
+	publish := fs.String("publish", "", "publish this shareable invite link as a Discover listing")
+	unlist := fs.String("unlist", "", "unlist the announcement with this event id (hex)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -1155,6 +1157,25 @@ func (e *env) discover(ctx context.Context, args []string) int {
 	}
 	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
+	switch {
+	case *publish != "":
+		ev, err := e.client.PublishDiscoverListing(ctx, e.me, *publish, e.client.Now())
+		if err != nil {
+			return e.fail("discover", err)
+		}
+		fmt.Fprintf(e.stdout, "event: %s\n", ev.ID.Hex())
+		return 0
+	case *unlist != "":
+		id, err := nostr.IDFromHex(strings.TrimSpace(*unlist))
+		if err != nil {
+			return e.fail("discover", err)
+		}
+		if _, err := e.client.RemoveDiscoverListing(ctx, e.me, id, e.client.Now()); err != nil {
+			return e.fail("discover", err)
+		}
+		fmt.Fprintf(e.stdout, "unlisted: %s\n", id.Hex())
+		return 0
+	}
 	invites, err := e.client.DiscoverInvites(ctx, client.DiscoverOptions{Limit: *limit, Resolve: !*noResolve})
 	if err != nil {
 		return e.fail("discover", err)

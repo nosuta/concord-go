@@ -318,6 +318,17 @@ shareable invite link. Unresolved fields print `-`; pass the link to `join`:
 concord-cli --relay wss://relay.ditto.pub join --link '<link from discover>'
 ```
 
+`--publish` lists a community by posting one of its shareable links as a
+kind-3314 announcement; `--unlist` removes one of your own announcements with
+a NIP-09 deletion (the JSON output carries each `eventId`).
+
+```sh
+concord-cli --relay wss://relay.ditto.pub discover --publish '<naddr>#<fragment>'
+# event: 5f3c...9ab1
+concord-cli --relay wss://relay.ditto.pub discover --unlist 5f3c...9ab1
+# unlisted: 5f3c...9ab1
+```
+
 Without an explicit `--relay`, `discover` defaults to the CORD stock relays
 (`wss://jskitty.com/nostr`, `wss://asia.vectorapp.io/nostr`,
 `wss://relay.ditto.pub`, `wss://relay.dreamith.to`), mirroring Armada's

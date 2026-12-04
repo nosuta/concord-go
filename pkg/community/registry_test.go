@@ -119,6 +119,80 @@ func TestRegistryCoordinateBinding(t *testing.T) {
 	}
 }
 
+// TestActiveInviteLinksByCreator keeps the creator mapping the flat aggregate
+// drops, for the admin's "who minted this link" display (CORD-05 §5).
+func TestActiveInviteLinksByCreator(t *testing.T) {
+	owner := nostr.SecretKey{1}
+	access, err := NewAccess(owner.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	roster := NewRoster(access.Identity.ID, owner.Public())
+	fold := NewFold()
+	member := nostr.SecretKey{2}
+
+	ownerLink := nostr.SecretKey{4}.Public()
+	ownerRumor, err := RegistryRumor(access.Identity.ID, owner.Public(), 1, nil,
+		[]nostr.PubKey{ownerLink}, nil, nostr.Timestamp(100))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerEdition, ownerHash, err := VerifyEdition(ownerRumor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fold.Accept(ownerEdition, ownerHash, roster); err != nil {
+		t.Fatal(err)
+	}
+
+	// Grant the member CREATE_INVITE so its registry counts.
+	role := [32]byte{0xa1}
+	roleEdition, roleHash := editionBuilder{actor: owner, vsk: VSKRole, eid: role, version: 1,
+		content: json.RawMessage(roleJSON(role, 5, PermCreateInvite))}.build(t)
+	if err := fold.Accept(roleEdition, roleHash, roster); err != nil {
+		t.Fatal(err)
+	}
+	if err := roster.Apply(roleEdition); err != nil {
+		t.Fatal(err)
+	}
+	grantEID := grantLocator(access.Identity.ID, member.Public())
+	grantEdition, grantHash := editionBuilder{actor: owner, vsk: VSKGrant, eid: grantEID, version: 1,
+		content: json.RawMessage(grantJSON(member.Public(), role))}.build(t)
+	if err := fold.Accept(grantEdition, grantHash, roster); err != nil {
+		t.Fatal(err)
+	}
+	if err := roster.Apply(grantEdition); err != nil {
+		t.Fatal(err)
+	}
+
+	memberLink := nostr.SecretKey{5}.Public()
+	memberRumor, err := RegistryRumor(access.Identity.ID, member.Public(), 1, nil,
+		[]nostr.PubKey{memberLink}, &Vac{GrantEID: grantEID, Version: 1, Hash: grantHash}, nostr.Timestamp(200))
+	if err != nil {
+		t.Fatal(err)
+	}
+	memberEdition, memberHash, err := VerifyEdition(memberRumor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fold.Accept(memberEdition, memberHash, roster); err != nil {
+		t.Fatalf("CREATE_INVITE holder must publish: %v", err)
+	}
+
+	got := fold.ActiveInviteLinksByCreator(roster)
+	want := []ActiveInviteLink{
+		{Creator: owner.Public(), Signer: ownerLink},
+		{Creator: member.Public(), Signer: memberLink},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("links by creator = %#v, want %#v", got, want)
+	}
+	// The flat aggregate is unchanged apart from ordering.
+	if flat := fold.ActiveInviteLinks(roster); len(flat) != 2 {
+		t.Fatalf("flat active set = %v", flat)
+	}
+}
+
 func TestRegistryRequiresCreateInvite(t *testing.T) {
 	owner := nostr.SecretKey{1}
 	access, err := NewAccess(owner.Public())

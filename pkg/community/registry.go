@@ -94,16 +94,22 @@ func RegistryRumor(communityID [32]byte, creator nostr.PubKey, version uint64, p
 	return EditionRumor(creator, VSKInviteRegistry, eid, version, prev, content, vac, createdAt)
 }
 
-// ActiveInviteLinks folds every creator's Registry into the aggregate
-// active-set that is the Community's Public/Private source of truth
-// (CORD-05 §5). A creator's registry is honored only while its author
-// currently holds CREATE_INVITE, so a demotion empties their contribution.
-func (f *Fold) ActiveInviteLinks(roster *Roster) []nostr.PubKey {
+// ActiveInviteLink pairs one live link signer with the account whose signed
+// Registry lists it (CORD-05 §5).
+type ActiveInviteLink struct {
+	Creator nostr.PubKey
+	Signer  nostr.PubKey
+}
+
+// ActiveInviteLinksByCreator folds every creator's Registry into the aggregate
+// active-set, keeping each link's creator. A signer claimed by two registries
+// resolves to the lowest creator key, so the result is independent of fold
+// order. Callers only ever hold the token of their own links.
+func (f *Fold) ActiveInviteLinksByCreator(roster *Roster) []ActiveInviteLink {
 	if roster == nil {
 		return nil
 	}
-	seen := map[nostr.PubKey]struct{}{}
-	var out []nostr.PubKey
+	bySigner := map[nostr.PubKey]nostr.PubKey{}
 	for _, chain := range f.entities {
 		if len(chain) == 0 {
 			continue
@@ -121,12 +127,34 @@ func (f *Fold) ActiveInviteLinks(roster *Roster) []nostr.PubKey {
 			continue
 		}
 		for _, pk := range reg.LinkSigners {
-			if _, dup := seen[pk]; dup {
+			if cur, ok := bySigner[pk]; ok && !idLess(author, cur) {
 				continue
 			}
-			seen[pk] = struct{}{}
-			out = append(out, pk)
+			bySigner[pk] = author
 		}
+	}
+	out := make([]ActiveInviteLink, 0, len(bySigner))
+	for signer, creator := range bySigner {
+		out = append(out, ActiveInviteLink{Creator: creator, Signer: signer})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Creator != out[j].Creator {
+			return idLess(out[i].Creator, out[j].Creator)
+		}
+		return idLess(out[i].Signer, out[j].Signer)
+	})
+	return out
+}
+
+// ActiveInviteLinks folds every creator's Registry into the aggregate
+// active-set that is the Community's Public/Private source of truth
+// (CORD-05 §5). A creator's registry is honored only while its author
+// currently holds CREATE_INVITE, so a demotion empties their contribution.
+func (f *Fold) ActiveInviteLinks(roster *Roster) []nostr.PubKey {
+	links := f.ActiveInviteLinksByCreator(roster)
+	out := make([]nostr.PubKey, 0, len(links))
+	for _, link := range links {
+		out = append(out, link.Signer)
 	}
 	sort.Slice(out, func(i, j int) bool { return idLess(out[i], out[j]) })
 	return out

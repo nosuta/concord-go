@@ -211,6 +211,19 @@ func (s *Session) RefreshInvite(ctx context.Context, signer nostr.PubKey, at wir
 	}, nil
 }
 
+// InviteLinksByCreator returns every live link signer in the community paired
+// with the account whose signed Registry lists it (CORD-05 §5). Only the
+// creator holds a link's token, so another account's entry can be named but
+// neither shared nor refreshed here.
+func (s *Session) InviteLinksByCreator() []community.ActiveInviteLink {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state == nil {
+		return nil
+	}
+	return s.state.Fold.ActiveInviteLinksByCreator(s.state.Roster)
+}
+
 // inviteBundle snapshots the community material a joiner needs: the access
 // proof, the relay set, and every private channel key the session holds.
 // Public channels derive from the community root and are not carried.

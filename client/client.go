@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nosuta/concord-go/pkg/ckdf"
 	"github.com/nosuta/concord-go/pkg/community"
 	"github.com/nosuta/concord-go/pkg/invite"
 	"github.com/nosuta/concord-go/pkg/store"
@@ -33,7 +34,12 @@ var (
 	// ErrChannelNotPrivate reports a rotation of a channel that carries no key,
 	// so it has nothing to rotate (CORD-03 §2).
 	ErrChannelNotPrivate = errors.New("client: channel is not private")
-	ErrBadBundle         = errors.New("client: invalid invite bundle")
+	// ErrBadBlobKey reports a Config.BlobKey that is neither empty nor 32 bytes.
+	ErrBadBlobKey = errors.New("client: blob key must be 32 bytes")
+	// ErrInviteListLocked reports an encrypted Invite List read without the
+	// blob key that sealed it.
+	ErrInviteListLocked = errors.New("client: invite list is encrypted and Config.BlobKey is not set")
+	ErrBadBundle        = errors.New("client: invalid invite bundle")
 	// ErrNoDmRelays reports that the account has no DM relay set, so it cannot
 	// send or receive NIP-17 direct messages.
 	ErrNoDmRelays = errors.New("client: no DM relays configured")
@@ -105,6 +111,12 @@ type Config struct {
 	Pool Pool
 	// Store persists events, cursors, and community access. Optional.
 	Store store.Store
+	// BlobKey, when set, encrypts engine-owned local blobs that hold secrets at
+	// rest. Today that is the per-account Invite List (link tokens and link
+	// signer secrets). Frontends own the 32-byte key and must pass the same one
+	// to read the blob back; the engine derives a per-account key from it.
+	// Empty keeps the legacy plaintext form (tests, headless bots).
+	BlobKey []byte
 	// Bus is the event bus. When nil, New creates one.
 	Bus *Bus
 	// BusBuffer is the buffer size Client.Subscribe uses for new
@@ -238,6 +250,10 @@ type sessionKey struct {
 // New builds a Client. Pool and Store are optional; the returned client
 // still supports local community creation and access persistence.
 func New(cfg Config) (*Client, error) {
+	if n := len(cfg.BlobKey); n != 0 && n != 32 {
+		return nil, ErrBadBlobKey
+	}
+	cfg.BlobKey = append([]byte(nil), cfg.BlobKey...)
 	if cfg.Bus == nil {
 		cfg.Bus = NewBus()
 	}
@@ -1232,12 +1248,39 @@ func parseHex32(s string) ([32]byte, error) {
 // Invite List persistence (CORD-05 §4). The list is self-encrypted kind 13303
 // on relays in other clients; here it is kept in the account's local store so
 // a Severing Refounding can retire the right links without a GUI round-trip.
+// It holds link tokens and link signer secrets, so a configured Config.BlobKey
+// seals it at rest.
 const inviteListKeyPrefix = "concord/invite-list/"
+
+const labelInviteListBlob = "concord/invite-list-blob"
 
 func inviteListKey(account nostr.PubKey) string { return inviteListKeyPrefix + account.Hex() }
 
+// inviteListEnvelope marks an encrypted Invite List. Version 1 is NIP-44 under
+// a key derived from Config.BlobKey and the account.
+type inviteListEnvelope struct {
+	Version int    `json:"v"`
+	NIP44   string `json:"nip44"`
+}
+
+// inviteListConvKey derives the account's at-rest conversation key. ok=false
+// means no BlobKey is configured and the legacy plaintext form is in use.
+func (c *Client) inviteListConvKey(account nostr.PubKey) ([32]byte, bool, error) {
+	var out [32]byte
+	if len(c.cfg.BlobKey) == 0 {
+		return out, false, nil
+	}
+	derived, err := ckdf.Derive32(c.cfg.BlobKey, account[:], labelInviteListBlob, nil)
+	if err != nil {
+		return out, false, err
+	}
+	copy(out[:], derived)
+	return out, true, nil
+}
+
 // LoadInviteList reads the account's locally persisted Invite List. A missing
-// blob reads as an empty list, like a fresh client.
+// blob reads as an empty list, like a fresh client; a blob sealed with a key
+// this client does not hold is refused rather than misread.
 func (c *Client) LoadInviteList(ctx context.Context, account nostr.PubKey) (invite.InviteList, error) {
 	var list invite.InviteList
 	if c.cfg.Store == nil {
@@ -1247,13 +1290,31 @@ func (c *Client) LoadInviteList(ctx context.Context, account nostr.PubKey) (invi
 	if err != nil || !ok {
 		return list, err
 	}
+	var envelope inviteListEnvelope
+	if err := json.Unmarshal(raw, &envelope); err == nil && envelope.Version == 1 && envelope.NIP44 != "" {
+		conv, encrypted, err := c.inviteListConvKey(account)
+		if err != nil {
+			return invite.InviteList{}, err
+		}
+		if !encrypted {
+			return invite.InviteList{}, ErrInviteListLocked
+		}
+		plain, err := nip44.Decrypt(envelope.NIP44, conv)
+		if err != nil {
+			return invite.InviteList{}, fmt.Errorf("client: cannot open invite list: %w", err)
+		}
+		raw = []byte(plain)
+	}
 	if err := json.Unmarshal(raw, &list); err != nil {
 		return invite.InviteList{}, fmt.Errorf("client: invalid invite list: %w", err)
 	}
 	return list, nil
 }
 
-// SaveInviteList persists the account's Invite List locally.
+// SaveInviteList persists the account's Invite List locally. With Config.BlobKey
+// set the blob is NIP-44 sealed; without it the legacy plaintext form is
+// written (tests and headless bots), and an existing plaintext list is read
+// either way.
 func (c *Client) SaveInviteList(ctx context.Context, account nostr.PubKey, list invite.InviteList) error {
 	if c.cfg.Store == nil {
 		return nil
@@ -1261,6 +1322,20 @@ func (c *Client) SaveInviteList(ctx context.Context, account nostr.PubKey, list 
 	raw, err := json.Marshal(list)
 	if err != nil {
 		return err
+	}
+	conv, encrypted, err := c.inviteListConvKey(account)
+	if err != nil {
+		return err
+	}
+	if encrypted {
+		sealed, err := nip44.Encrypt(string(raw), conv)
+		if err != nil {
+			return err
+		}
+		raw, err = json.Marshal(inviteListEnvelope{Version: 1, NIP44: sealed})
+		if err != nil {
+			return err
+		}
 	}
 	return c.cfg.Store.PutBlob(ctx, inviteListKey(account), raw)
 }

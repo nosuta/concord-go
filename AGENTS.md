@@ -141,6 +141,12 @@ consistent when you touch the store or session fold:
   (`client/latestpersist.go`). Reused only while the channel's current
   Chat-Plane scope's newest stored wrap id is unchanged (a sound freshness
   bound: an older late arrival cannot change the newest id or "latest").
+- `concord/invite-list/<account>` — the account's Invite List (CORD-05 §4):
+  link tokens, link signer secrets, labels and the channel selection. When
+  `Config.BlobKey` is set, the engine NIP-44 seals it under a per-account key
+  (`client/client.go` `LoadInviteList`/`SaveInviteList`); a legacy plaintext
+  blob still reads, and a sealed blob without the key fails closed. Frontends
+  own the 32-byte key (CLI: the account secret; GUI: the app at-rest key).
 - `events.rumor` (SQLite column) — the decrypted rumor of a stored chat wrap,
   written once when the wrap is first opened and verified (`ApplyOpened` and the
   `queryOpened` read helper, `client/session.go`; STORE_TODO S2). A read returns

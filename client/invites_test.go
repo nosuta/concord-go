@@ -1,7 +1,9 @@
 package client
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"testing"
@@ -52,6 +54,72 @@ func TestCreateInviteIsPublicAndRevocable(t *testing.T) {
 	}
 	if session.IsPublic() {
 		t.Fatalf("community should read as private after revoking the only link")
+	}
+}
+
+// TestInviteListEncryptedAtRest covers Config.BlobKey: the persisted Invite
+// List holds link tokens and signer secrets, so it must not sit in the store in
+// the clear, and a client without the key must fail closed.
+func TestInviteListEncryptedAtRest(t *testing.T) {
+	ctx := context.Background()
+	pool := newFakePool()
+	mem := store.NewMemStore()
+	t.Cleanup(func() { _ = mem.Close() })
+	key := bytes.Repeat([]byte{7}, 32)
+	c, err := New(Config{Pool: pool, Store: mem, BlobKey: key})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	owner, _ := c.AddAccount(nostr.SecretKey{3})
+	session, err := c.CreateCommunity(owner, CommunityOptions{Relays: []string{"wss://relay.example"}})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	inv, err := session.CreateInvite(ctx, InviteOptions{Label: "lobby"}, 1_700_000_000_000)
+	if err != nil {
+		t.Fatalf("create invite: %v", err)
+	}
+
+	raw, ok, err := mem.Blob(ctx, inviteListKey(owner))
+	if err != nil || !ok {
+		t.Fatalf("read blob: ok=%v err=%v", ok, err)
+	}
+	if bytes.Contains(raw, []byte("signer_sk")) || bytes.Contains(raw, inv.Token[:]) {
+		t.Fatalf("invite list is in the clear: %q", raw)
+	}
+	var envelope inviteListEnvelope
+	if err := json.Unmarshal(raw, &envelope); err != nil || envelope.Version != 1 || envelope.NIP44 == "" {
+		t.Fatalf("blob envelope = %+v (err=%v)", envelope, err)
+	}
+
+	list, err := c.LoadInviteList(ctx, owner)
+	if err != nil || len(list.Entries) != 1 || list.Entries[0].Token != inv.Token {
+		t.Fatalf("load = %#v, %v", list, err)
+	}
+
+	// A client without the key must refuse to guess, and a wrong key must not
+	// decrypt.
+	locked, err := New(Config{Pool: pool, Store: mem})
+	if err != nil {
+		t.Fatalf("locked client: %v", err)
+	}
+	if _, err := locked.LoadInviteList(ctx, owner); !errors.Is(err, ErrInviteListLocked) {
+		t.Fatalf("missing key = %v, want ErrInviteListLocked", err)
+	}
+	wrong, err := New(Config{Pool: pool, Store: mem, BlobKey: bytes.Repeat([]byte{8}, 32)})
+	if err != nil {
+		t.Fatalf("wrong-key client: %v", err)
+	}
+	if _, err := wrong.LoadInviteList(ctx, owner); err == nil {
+		t.Fatal("a wrong blob key decrypted the list")
+	}
+
+	// A legacy plaintext list still reads so an upgrade does not lose links.
+	if err := mem.PutBlob(ctx, inviteListKey(owner), []byte(`{"entries":[],"tombstones":[]}`)); err != nil {
+		t.Fatalf("seed plaintext: %v", err)
+	}
+	if legacy, err := c.LoadInviteList(ctx, owner); err != nil || len(legacy.Entries) != 0 {
+		t.Fatalf("legacy load = %#v, %v", legacy, err)
 	}
 }
 

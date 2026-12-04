@@ -177,6 +177,17 @@ concord-cli refound --community aeb5...6287 --remove 9c01...44be
 # epoch: 1
 ```
 
+### `dissolve`
+
+Seal a community read-only with the owner's signed tombstone (CORD-02 §9).
+This is terminal: there is no un-dissolve, and every member client stops
+writing once it folds the tombstone.
+
+```sh
+concord-cli dissolve --community aeb5...6287
+# dissolved
+```
+
 ### Roles (`role-create`, `role-update`, `roles`)
 
 Roles are named permission bundles at a position. The owner is position 0,

@@ -79,6 +79,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "  send        --community <hex> --channel <hex> --text <text>")
 		fmt.Fprintln(stderr, "  metadata    --community <hex> [--name <n>] [--description <d>] [--timer <seconds>] [--relay <url>]")
 		fmt.Fprintln(stderr, "  refound     --community <hex> [--remove <pubkey-hex>]...")
+		fmt.Fprintln(stderr, "  dissolve    --community <hex>")
 		fmt.Fprintln(stderr, "  role-create --community <hex> --name <n> [--permissions <dec>|--perm <name>]... [--position <n>] [--color <n>] [--channel <hex>]")
 		fmt.Fprintln(stderr, "  role-update --community <hex> --role <hex> --name <n> [--permissions <dec>|--perm <name>]... [--position <n>] [--color <n>] [--channel <hex>]")
 		fmt.Fprintln(stderr, "  roles       --community <hex>")
@@ -162,6 +163,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return e.metadata(ctx, cmdArgs)
 	case "refound":
 		return e.refound(ctx, cmdArgs)
+	case "dissolve":
+		return e.dissolve(ctx, cmdArgs)
 	case "role-create":
 		return e.roleCreate(ctx, cmdArgs)
 	case "role-update":
@@ -221,6 +224,9 @@ func (e *env) open(ctx context.Context, storePath, secretHex string) error {
 	e.store = st
 
 	cfg := client.Config{Store: st, Relays: e.relays}
+	// The CLI has no app-level key; the account secret owns the list, so it
+	// seals the engine's secret blobs (the Invite List).
+	cfg.BlobKey = append([]byte(nil), secret[:]...)
 	switch {
 	case e.offline:
 		cfg.Pool = nullPool{}
@@ -1322,6 +1328,27 @@ func (e *env) refound(ctx context.Context, args []string) int {
 		return e.fail("refound", err)
 	}
 	fmt.Fprintf(e.stdout, "epoch: %d\n", newAccess.RootEpoch)
+	return 0
+}
+
+// dissolve seals the community read-only with the owner's signed tombstone
+// (CORD-02 §9). It is terminal: there is no un-dissolve.
+func (e *env) dissolve(ctx context.Context, args []string) int {
+	fs := e.flagSet("dissolve")
+	communityHex := fs.String("community", "", "community id (hex)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	session, err := e.sessionFor(ctx, *communityHex)
+	if err != nil {
+		return e.fail("dissolve", err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	if _, err := session.Dissolve(ctx, e.client.Now()); err != nil {
+		return e.fail("dissolve", err)
+	}
+	fmt.Fprintln(e.stdout, "dissolved")
 	return 0
 }
 

@@ -162,6 +162,11 @@ func TestOfflineFlow(t *testing.T) {
 	if listed = runOK("invite", "--community", communityID, "--list"); strings.Contains(listed, signer) {
 		t.Fatalf("revoked link still listed: %q", listed)
 	}
+
+	// Dissolution is terminal; run it last.
+	if out := runOK("dissolve", "--community", communityID); !strings.Contains(out, "dissolved") {
+		t.Fatalf("dissolve output = %q", out)
+	}
 }
 
 // fieldValue returns the text after prefix on the first matching line.

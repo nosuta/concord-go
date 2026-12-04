@@ -181,6 +181,63 @@ func (e *InviteEntry) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// InviteChannelsKey is the extension key under which an entry records the
+// private channel ids its bundle vends (CORD-05 §1). It is an extension field,
+// not part of CORD-05 §4's core shape, so other implementations preserve and
+// ignore it.
+const InviteChannelsKey = "channels"
+
+// SetChannels records the private channel ids the invite vends. Empty means
+// public channels only, which is the default, and leaves the field absent.
+func (e *InviteEntry) SetChannels(ids [][32]byte) error {
+	if len(ids) == 0 {
+		if e.Extra != nil {
+			delete(e.Extra, InviteChannelsKey)
+		}
+		return nil
+	}
+	hexes := make([]string, 0, len(ids))
+	seen := make(map[[32]byte]struct{}, len(ids))
+	for _, id := range ids {
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		hexes = append(hexes, hex.EncodeToString(id[:]))
+	}
+	raw, err := json.Marshal(hexes)
+	if err != nil {
+		return err
+	}
+	if e.Extra == nil {
+		e.Extra = map[string]json.RawMessage{}
+	}
+	e.Extra[InviteChannelsKey] = raw
+	return nil
+}
+
+// Channels returns the private channel ids this entry's bundle vends. A
+// missing field reads as none (public channels only).
+func (e InviteEntry) Channels() [][32]byte {
+	raw, ok := e.Extra[InviteChannelsKey]
+	if !ok {
+		return nil
+	}
+	var hexes []string
+	if err := json.Unmarshal(raw, &hexes); err != nil {
+		return nil
+	}
+	out := make([][32]byte, 0, len(hexes))
+	for _, h := range hexes {
+		id, err := parseHex32(h)
+		if err != nil {
+			continue
+		}
+		out = append(out, id)
+	}
+	return out
+}
+
 // MarshalJSON renders one tombstone, preserving unknown fields.
 func (t InviteTombstone) MarshalJSON() ([]byte, error) {
 	m := make(map[string]json.RawMessage, len(t.Extra)+2)
@@ -422,6 +479,9 @@ func (l InviteList) Validate() error {
 		}
 		if len(e.Label) > MaxInviteLabel {
 			return fmt.Errorf("%w: entry label exceeds %d bytes", ErrInviteList, MaxInviteLabel)
+		}
+		if len(e.Channels()) > MaxInviteChannels {
+			return fmt.Errorf("%w: entry channels exceeds %d", ErrInviteList, MaxInviteChannels)
 		}
 		if _, err := parseSecret(hex.EncodeToString(e.SignerSK[:])); err != nil {
 			return err

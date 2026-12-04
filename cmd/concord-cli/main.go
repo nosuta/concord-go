@@ -947,6 +947,8 @@ func (e *env) invite(ctx context.Context, args []string) int {
 	list := fs.Bool("list", false, "list the links this account minted")
 	refresh := fs.String("refresh", "", "refresh the link with this signer pubkey (hex)")
 	revoke := fs.String("revoke", "", "revoke the link with this signer pubkey (hex)")
+	var channels stringList
+	fs.Var(&channels, "channel", "private channel id (hex) whose key the link vends; repeatable; none = public channels only")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -962,7 +964,19 @@ func (e *env) invite(ctx context.Context, args []string) int {
 	case *revoke != "":
 		return e.revokeInvite(ctx, session, *revoke)
 	}
-	created, err := session.CreateInvite(ctx, client.InviteOptions{Label: *label, ExpiresAt: *expires}, e.client.Now())
+	selected := make([][32]byte, 0, len(channels))
+	for _, raw := range channels {
+		id, err := parseHex32(strings.TrimSpace(raw))
+		if err != nil {
+			return e.fail("invite", err)
+		}
+		selected = append(selected, id)
+	}
+	created, err := session.CreateInvite(ctx, client.InviteOptions{
+		Label:     *label,
+		ExpiresAt: *expires,
+		Channels:  selected,
+	}, e.client.Now())
 	if err != nil {
 		return e.fail("invite", err)
 	}
@@ -1015,8 +1029,8 @@ func (e *env) listInvites(ctx context.Context, session *client.Session) int {
 		if label == "" {
 			label = "-"
 		}
-		fmt.Fprintf(e.stdout, "%s %s epoch=%d created=%d state=%s\n",
-			entry.SignerSK.Public().Hex(), label, entry.Epoch, entry.CreatedAt, state)
+		fmt.Fprintf(e.stdout, "%s %s epoch=%d created=%d channels=%d state=%s\n",
+			entry.SignerSK.Public().Hex(), label, entry.Epoch, entry.CreatedAt, len(entry.Channels()), state)
 	}
 	return 0
 }

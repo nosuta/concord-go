@@ -259,12 +259,21 @@ signer secret is never printed or stored in the clear by the frontend: it goes
 into the account's Invite List, so the link can still be managed after a
 restart.
 
+A link carries **no private channel keys by default**: joining grants access to
+the public channels, which derive from the community root. To include specific
+private channels, repeat `--channel` with their ids; the bundle then vends only
+those keys.
+
+```sh
+concord-cli invite --community aeb5...6287 --label staff --channel 1f2c...9ab1
+```
+
 ```sh
 # List the links this account minted (newest first). A link whose epoch is
 # behind the community's current epoch needs --refresh before it can carry new
 # joiners across a Refounding.
 concord-cli invite --community aeb5...6287 --list
-# 7d1e... lobby epoch=0 created=1700000000000 state=live
+# 7d1e... lobby epoch=0 created=1700000000000 channels=0 state=live
 
 # Re-seal a link at the current epoch. The URL does not change, so a link
 # already shared keeps working after a Refounding (CORD-06 §3).

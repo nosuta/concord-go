@@ -363,6 +363,78 @@ func TestSeveringRefoundRetiresCreatorLinks(t *testing.T) {
 	}
 }
 
+// TestCreateInviteChannelSelection covers the opt-in rule: a bundle carries no
+// private channel keys unless the creator names them, and a Refresh re-seals
+// the same selection.
+func TestCreateInviteChannelSelection(t *testing.T) {
+	ctx := context.Background()
+	pool := newFakePool()
+	mem := store.NewMemStore()
+	t.Cleanup(func() { _ = mem.Close() })
+	c, err := New(Config{Pool: pool, Store: mem})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	owner, _ := c.AddAccount(nostr.SecretKey{3})
+	idA, idB := [32]byte{0x0a}, [32]byte{0x0b}
+	keyA, keyB := [32]byte{0x42}, [32]byte{0x43}
+	session, err := c.CreateCommunity(owner, CommunityOptions{
+		Relays: []string{"wss://relay.example"},
+		Channels: []community.Channel{
+			{ID: idA, Private: true, Key: &keyA, Epoch: 2},
+			{ID: idB, Private: true, Key: &keyB, Epoch: 4},
+		},
+	})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	// Default: public channels only, no keys vended.
+	plain, err := session.CreateInvite(ctx, InviteOptions{Label: "public"}, 1_700_000_000_000)
+	if err != nil {
+		t.Fatalf("create default invite: %v", err)
+	}
+	if len(plain.Bundle.Channels) != 0 {
+		t.Fatalf("default bundle vends private channels: %#v", plain.Bundle.Channels)
+	}
+
+	// Selecting one private channel vends only that key.
+	picked, err := session.CreateInvite(ctx, InviteOptions{Channels: [][32]byte{idB}}, 1_700_000_001_000)
+	if err != nil {
+		t.Fatalf("create selected invite: %v", err)
+	}
+	if len(picked.Bundle.Channels) != 1 || picked.Bundle.Channels[0].ID != idB ||
+		picked.Bundle.Channels[0].Epoch != 4 {
+		t.Fatalf("selected bundle channels = %#v", picked.Bundle.Channels)
+	}
+	list, err := c.LoadInviteList(ctx, owner)
+	if err != nil {
+		t.Fatalf("load list: %v", err)
+	}
+	entry, ok := inviteEntryBySigner(list, picked.LinkSigner.Public())
+	if !ok {
+		t.Fatal("selected invite not persisted")
+	}
+	if channels := entry.Channels(); len(channels) != 1 || channels[0] != idB {
+		t.Fatalf("entry channels = %v, want [%x]", channels, idB)
+	}
+
+	// Refresh keeps the selection instead of widening it.
+	refreshed, err := session.RefreshInvite(ctx, picked.LinkSigner.Public(), 1_700_000_002_000)
+	if err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if len(refreshed.Bundle.Channels) != 1 || refreshed.Bundle.Channels[0].ID != idB {
+		t.Fatalf("refreshed bundle channels = %#v", refreshed.Bundle.Channels)
+	}
+
+	// A public channel (or an unknown id) cannot be selected: it has no key to
+	// vend, and failing loudly beats minting a link with less access than asked.
+	if _, err := session.CreateInvite(ctx, InviteOptions{Channels: [][32]byte{{0x0c}}}, 1_700_000_003_000); !errors.Is(err, ErrUnknownChannel) {
+		t.Fatalf("unknown channel = %v, want ErrUnknownChannel", err)
+	}
+}
+
 func TestResolveLinkJoins(t *testing.T) {
 	pool := newFakePool()
 	ownerMem := store.NewMemStore()
@@ -513,7 +585,7 @@ func TestCreatedInviteJoins(t *testing.T) {
 	if _, err := ownerSession.PublishGenesis(context.Background(), "Testville", 1_700_000_000_000); err != nil {
 		t.Fatalf("publish genesis: %v", err)
 	}
-	inv, err := ownerSession.CreateInvite(context.Background(), InviteOptions{}, 1_700_000_000_000)
+	inv, err := ownerSession.CreateInvite(context.Background(), InviteOptions{Channels: [][32]byte{channelID}}, 1_700_000_000_000)
 	if err != nil {
 		t.Fatalf("create invite: %v", err)
 	}

@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/nosuta/concord-go/pkg/community"
 	"github.com/nosuta/concord-go/pkg/invite"
@@ -21,6 +22,11 @@ type InviteOptions struct {
 	// ExpiresAt, when non-zero, is a unix-ms deadline after which joins are
 	// refused while the preview still renders.
 	ExpiresAt int64
+	// Channels lists the private channels whose keys the bundle vends, by id.
+	// Empty (the default) shares public channels only: a bearer link should
+	// not hand out private channel keys unless the creator chose to. Public
+	// channels derive from the community root and need no keys.
+	Channels [][32]byte
 }
 
 // Invite is a created invite link. LinkSigner must be retained to revoke the
@@ -61,7 +67,10 @@ func (s *Session) CreateInvite(ctx context.Context, opts InviteOptions, at wire.
 		return nil, err
 	}
 	linkSigner := nostr.Generate()
-	bundle := s.inviteBundle(opts)
+	bundle, err := s.inviteBundle(opts)
+	if err != nil {
+		return nil, err
+	}
 	event, err := invite.BundleEvent(bundle, linkSigner, token[:], ts)
 	if err != nil {
 		return nil, err
@@ -88,6 +97,11 @@ func (s *Session) CreateInvite(ctx context.Context, opts InviteOptions, at wire.
 		CreatedAt: int64(at),
 		ExpiresAt: opts.ExpiresAt,
 		Epoch:     bundle.RootEpoch,
+	}
+	// Record the private channel selection so a Refresh re-seals the same set
+	// instead of widening or narrowing the link's access.
+	if err := entry.SetChannels(opts.Channels); err != nil {
+		return nil, err
 	}
 	if err := s.rememberInvite(ctx, entry); err != nil {
 		return nil, err
@@ -123,7 +137,10 @@ func (s *Session) SendDirectInvite(ctx context.Context, recipient nostr.PubKey, 
 	if !ok {
 		return ErrNoAccount
 	}
-	bundle := s.inviteBundle(opts)
+	bundle, err := s.inviteBundle(opts)
+	if err != nil {
+		return err
+	}
 	createdAt := nostr.Timestamp(0)
 	if at > 0 {
 		createdAt = nostr.Timestamp(int64(at) / 1000)
@@ -187,7 +204,14 @@ func (s *Session) RefreshInvite(ctx context.Context, signer nostr.PubKey, at wir
 	if err != nil {
 		return nil, err
 	}
-	bundle := s.inviteBundle(InviteOptions{Label: entry.Label, ExpiresAt: entry.ExpiresAt})
+	bundle, err := s.inviteBundle(InviteOptions{
+		Label:     entry.Label,
+		ExpiresAt: entry.ExpiresAt,
+		Channels:  entry.Channels(),
+	})
+	if err != nil {
+		return nil, err
+	}
 	event, err := invite.BundleEvent(bundle, entry.SignerSK, entry.Token[:], ts)
 	if err != nil {
 		return nil, err
@@ -225,9 +249,10 @@ func (s *Session) InviteLinksByCreator() []community.ActiveInviteLink {
 }
 
 // inviteBundle snapshots the community material a joiner needs: the access
-// proof, the relay set, and every private channel key the session holds.
-// Public channels derive from the community root and are not carried.
-func (s *Session) inviteBundle(opts InviteOptions) invite.Bundle {
+// proof, the relay set, and the keys of the private channels the creator chose
+// to share. Public channels derive from the community root and are not
+// carried, so an invite with no selection is public-only.
+func (s *Session) inviteBundle(opts InviteOptions) (invite.Bundle, error) {
 	bundle := invite.Bundle{
 		CommunityID:   s.access.Identity.ID,
 		Owner:         s.access.Identity.Owner,
@@ -255,9 +280,21 @@ func (s *Session) inviteBundle(opts InviteOptions) invite.Bundle {
 	for _, ch := range s.ActiveChannels() {
 		names[ch.ChannelID] = ch.Name
 	}
+	held := map[[32]byte]community.Channel{}
 	for _, ch := range s.Channels() {
-		if !ch.Private || ch.Key == nil {
+		if ch.Private && ch.Key != nil {
+			held[ch.ID] = ch
+		}
+	}
+	seen := map[[32]byte]struct{}{}
+	for _, id := range opts.Channels {
+		if _, dup := seen[id]; dup {
 			continue
+		}
+		seen[id] = struct{}{}
+		ch, ok := held[id]
+		if !ok {
+			return invite.Bundle{}, fmt.Errorf("%w: %x is not a held private channel", ErrUnknownChannel, id)
 		}
 		bundle.Channels = append(bundle.Channels, invite.Channel{
 			ID:    ch.ID,
@@ -266,7 +303,7 @@ func (s *Session) inviteBundle(opts InviteOptions) invite.Bundle {
 			Name:  names[ch.ID],
 		})
 	}
-	return bundle
+	return bundle, nil
 }
 
 // updateRegistry publishes the creator's next vsk 8 edition with a link

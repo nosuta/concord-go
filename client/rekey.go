@@ -145,7 +145,17 @@ func (s *Session) Refound(ctx context.Context, opts RefoundOptions) (community.A
 	s.mu.Lock()
 	s.epochAt = opts.At
 	s.mu.Unlock()
-	s.client.bus.Publish(RefoundedEvent{Community: s.communityID, Epoch: to.RootEpoch, Removed: opts.Removed})
+	s.client.bus.Publish(RefoundedEvent{
+		Community: s.communityID,
+		Epoch:     to.RootEpoch,
+		Removed:   opts.Removed,
+		Sever:     opts.Sever,
+	})
+	if opts.Sever {
+		// CORD-06 §3: the refounder is a link creator too, so it retires its
+		// own pre-sever links just like a member adopting the rotation does.
+		s.retireLinksOnSever(ctx, to.RootEpoch)
+	}
 	return to, nil
 }
 
@@ -353,20 +363,34 @@ func (s *Session) adoptBaseRekeyOpened(ctx context.Context, opened stream.Opened
 	if sever {
 		// CORD-06 §3: retire this account's pre-sever public links and never
 		// refresh them into the new epoch. Links at the new epoch stand.
-		if list, err := s.client.LoadInviteList(ctx, s.account); err == nil {
-			if updated, revocations, err := RetireLinksOnSever(ctx, list, s.communityID, header.NewEpoch, s.client.Now()); err == nil {
-				for _, ev := range revocations {
-					if err := s.client.publishEvent(ctx, s.relays, ev); err != nil {
-						s.emitError("sever-link", err)
-					}
-				}
-				if err := s.client.SaveInviteList(ctx, s.account, updated); err != nil {
-					s.emitError("sever-list", err)
-				}
-			}
-		}
+		s.retireLinksOnSever(ctx, header.NewEpoch)
 	}
 	return true, nil
+}
+
+// retireLinksOnSever tombstones this account's pre-sever public links and
+// never refreshes them into the new epoch (CORD-06 §3). Both the refounder and
+// a member adopting the rotation run it, so no creator keeps a live link that
+// should have died with the containment.
+func (s *Session) retireLinksOnSever(ctx context.Context, newEpoch uint64) {
+	list, err := s.client.LoadInviteList(ctx, s.account)
+	if err != nil {
+		s.emitError("sever-list", err)
+		return
+	}
+	updated, revocations, err := RetireLinksOnSever(ctx, list, s.communityID, newEpoch, s.client.Now())
+	if err != nil {
+		s.emitError("sever-list", err)
+		return
+	}
+	for _, ev := range revocations {
+		if err := s.client.publishEvent(ctx, s.relays, ev); err != nil {
+			s.emitError("sever-link", err)
+		}
+	}
+	if err := s.client.SaveInviteList(ctx, s.account, updated); err != nil {
+		s.emitError("sever-list", err)
+	}
 }
 
 // adoptAccess installs new epoch access (and any rotated channel keys),

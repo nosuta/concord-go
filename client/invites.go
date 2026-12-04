@@ -2,12 +2,17 @@ package client
 
 import (
 	"context"
+	"errors"
 
 	"github.com/nosuta/concord-go/pkg/community"
 	"github.com/nosuta/concord-go/pkg/invite"
 	"github.com/nosuta/concord-go/pkg/wire"
 	"github.com/nosuta/nostr"
 )
+
+// ErrInviteNotInList reports a link signer the account never minted or has
+// already retired, so there is nothing to refresh.
+var ErrInviteNotInList = errors.New("client: invite signer is not in the account's invite list")
 
 // InviteOptions tunes a created invite link.
 type InviteOptions struct {
@@ -153,10 +158,57 @@ func (s *Session) RevokeInvite(ctx context.Context, linkSigner nostr.SecretKey, 
 	}
 	// The tombstone already landed, so bookkeeping is best effort: a store
 	// failure must not make the caller retry a revocation that took effect.
-	if err := s.retireInvite(ctx, linkSigner); err != nil {
+	if err := s.retireInvite(ctx, linkSigner.Public()); err != nil {
 		s.emitError("invite-list", err)
 	}
 	return nil
+}
+
+// RefreshInvite re-seals a minted link's bundle at its existing coordinate
+// with the session's current access and epoch (CORD-05 §2). The token and link
+// signer are unchanged, so the URL already shared keeps working across a
+// CORD-06 rotation; only the encrypted bundle is replaced.
+func (s *Session) RefreshInvite(ctx context.Context, signer nostr.PubKey, at wire.Millis) (*Invite, error) {
+	ts, err := timestamp(at)
+	if err != nil {
+		return nil, err
+	}
+	list, err := s.client.LoadInviteList(ctx, s.account)
+	if err != nil {
+		return nil, err
+	}
+	entry, ok := inviteEntryBySigner(list, signer)
+	if !ok {
+		return nil, ErrInviteNotInList
+	}
+	// The link's fragment and relay hints were fixed at mint time; a refresh
+	// replaces the bundle, it does not re-encode the shareable URL.
+	_, fragment, err := invite.ParseLink(entry.URL)
+	if err != nil {
+		return nil, err
+	}
+	bundle := s.inviteBundle(InviteOptions{Label: entry.Label, ExpiresAt: entry.ExpiresAt})
+	event, err := invite.BundleEvent(bundle, entry.SignerSK, entry.Token[:], ts)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.client.publishEvent(ctx, s.relays, event); err != nil {
+		return nil, err
+	}
+	// The fresh bundle is live; recording the epoch is bookkeeping, so a store
+	// failure must not report the refresh as failed.
+	entry.Epoch = bundle.RootEpoch
+	if err := s.replaceInviteEntry(ctx, entry); err != nil {
+		s.emitError("invite-list", err)
+	}
+	return &Invite{
+		Bundle:     bundle,
+		LinkSigner: entry.SignerSK,
+		Token:      entry.Token,
+		Locator:    invite.Locator(signer, s.relays),
+		Fragment:   fragment,
+		Event:      event,
+	}, nil
 }
 
 // inviteBundle snapshots the community material a joiner needs: the access
@@ -265,32 +317,48 @@ func (s *Session) forgetInvite(ctx context.Context, token [16]byte) error {
 	return s.client.SaveInviteList(ctx, s.account, list)
 }
 
-// retireInvite records the tombstone for a revoked link and drops its secret:
-// revocation is terminal (CORD-05 §4), so nothing here is needed again. A
-// link minted by an older client build has no entry, which is not an error.
-func (s *Session) retireInvite(ctx context.Context, signer nostr.SecretKey) error {
+// inviteEntryBySigner finds a live entry by its link signer pubkey.
+func inviteEntryBySigner(list invite.InviteList, signer nostr.PubKey) (invite.InviteEntry, bool) {
+	for _, e := range list.Entries {
+		if e.SignerSK.Public() == signer {
+			return e, true
+		}
+	}
+	return invite.InviteEntry{}, false
+}
+
+// replaceInviteEntry rewrites a stored entry in place, matched by token. A
+// missing entry (a concurrent revoke) is left alone rather than resurrected.
+func (s *Session) replaceInviteEntry(ctx context.Context, entry invite.InviteEntry) error {
 	list, err := s.client.LoadInviteList(ctx, s.account)
 	if err != nil {
 		return err
 	}
-	var (
-		token       [16]byte
-		communityID [32]byte
-		found       bool
-	)
-	for _, e := range list.Entries {
-		if e.SignerSK == signer {
-			token, communityID, found = e.Token, e.CommunityID, true
+	for i, cur := range list.Entries {
+		if cur.Token == entry.Token {
+			list.Entries[i] = entry
 			break
 		}
 	}
-	if !found {
+	return s.client.SaveInviteList(ctx, s.account, list)
+}
+
+// retireInvite records the tombstone for a revoked link and drops its secret:
+// revocation is terminal (CORD-05 §4), so nothing here is needed again. A
+// link minted by an older client build has no entry, which is not an error.
+func (s *Session) retireInvite(ctx context.Context, signer nostr.PubKey) error {
+	list, err := s.client.LoadInviteList(ctx, s.account)
+	if err != nil {
+		return err
+	}
+	entry, ok := inviteEntryBySigner(list, signer)
+	if !ok {
 		return nil
 	}
-	list.Revoke(token, communityID)
+	list.Revoke(entry.Token, entry.CommunityID)
 	kept := list.Entries[:0]
 	for _, e := range list.Entries {
-		if e.Token != token {
+		if e.Token != entry.Token {
 			kept = append(kept, e)
 		}
 	}

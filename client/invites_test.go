@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"errors"
 	"reflect"
 	"testing"
 
@@ -185,6 +186,138 @@ func TestCreateInviteCapsBootstrapRelays(t *testing.T) {
 	}
 	if want := relays[:invite.MaxBootstrapRelays]; !reflect.DeepEqual(boot, want) {
 		t.Fatalf("bootstrap relays = %v, want %v", boot, want)
+	}
+}
+
+// TestRefreshInviteKeepsLinkAcrossEpoch proves a shared URL survives a
+// CORD-06 rotation: the same token and signer are re-sealed with the new epoch
+// instead of minting a new link.
+func TestRefreshInviteKeepsLinkAcrossEpoch(t *testing.T) {
+	ctx := context.Background()
+	pool := newFakePool()
+	mem := store.NewMemStore()
+	t.Cleanup(func() { _ = mem.Close() })
+	c, err := New(Config{Pool: pool, Store: mem})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	owner, _ := c.AddAccount(nostr.SecretKey{3})
+	session, err := c.CreateCommunity(owner, CommunityOptions{Relays: []string{"wss://relay.example"}})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if err := session.SetMetadata(ctx, community.Metadata{Name: "Refreshville"}, c.Now()); err != nil {
+		t.Fatalf("metadata: %v", err)
+	}
+	inv, err := session.CreateInvite(ctx, InviteOptions{Label: "lobby"}, 1_700_000_000_000)
+	if err != nil {
+		t.Fatalf("create invite: %v", err)
+	}
+	link := inv.URL()
+
+	if _, err := session.Refound(ctx, RefoundOptions{At: c.Now()}); err != nil {
+		t.Fatalf("refound: %v", err)
+	}
+	if session.Access().RootEpoch == 0 {
+		t.Fatal("refound did not advance the epoch")
+	}
+	refreshed, err := session.RefreshInvite(ctx, inv.LinkSigner.Public(), 1_700_000_010_000)
+	if err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if refreshed.Token != inv.Token || refreshed.LinkSigner != inv.LinkSigner {
+		t.Fatal("refresh must keep the token and link signer")
+	}
+	if refreshed.URL() != link {
+		t.Fatalf("refresh changed the link: %q != %q", refreshed.URL(), link)
+	}
+	if refreshed.Bundle.RootEpoch != session.Access().RootEpoch {
+		t.Fatalf("bundle epoch = %d, want %d", refreshed.Bundle.RootEpoch, session.Access().RootEpoch)
+	}
+
+	bundle, err := c.ResolveLink(ctx, link, nostr.SubscriptionOptions{})
+	if err != nil {
+		t.Fatalf("resolve refreshed link: %v", err)
+	}
+	if bundle.RootEpoch != session.Access().RootEpoch || bundle.CommunityID != session.CommunityID() {
+		t.Fatalf("resolved bundle = epoch %d community %x", bundle.RootEpoch, bundle.CommunityID)
+	}
+	if bundle.Label != "lobby" {
+		t.Fatalf("refresh dropped the label: %q", bundle.Label)
+	}
+	list, err := c.LoadInviteList(ctx, owner)
+	if err != nil {
+		t.Fatalf("load list: %v", err)
+	}
+	if len(list.Entries) != 1 || list.Entries[0].Epoch != session.Access().RootEpoch {
+		t.Fatalf("entry after refresh = %#v", list.Entries)
+	}
+}
+
+// TestRefreshInviteUnknownSigner refuses a link the account does not own.
+func TestRefreshInviteUnknownSigner(t *testing.T) {
+	c, err := New(Config{Pool: newFakePool(), Store: store.NewMemStore()})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	t.Cleanup(func() { _ = c.cfg.Store.Close() })
+	owner, _ := c.AddAccount(nostr.SecretKey{3})
+	session, err := c.CreateCommunity(owner, CommunityOptions{})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	_, err = session.RefreshInvite(context.Background(), nostr.SecretKey{9}.Public(), 1_700_000_000_000)
+	if !errors.Is(err, ErrInviteNotInList) {
+		t.Fatalf("refresh unknown signer = %v, want ErrInviteNotInList", err)
+	}
+}
+
+// TestSeveringRefoundRetiresCreatorLinks covers the refounder side of
+// CORD-06 §3: a containment must tombstone its own pre-sever links, not just
+// those of members adopting the rotation.
+func TestSeveringRefoundRetiresCreatorLinks(t *testing.T) {
+	ctx := context.Background()
+	pool := newFakePool()
+	mem := store.NewMemStore()
+	t.Cleanup(func() { _ = mem.Close() })
+	c, err := New(Config{Pool: pool, Store: mem})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	owner, _ := c.AddAccount(nostr.SecretKey{3})
+	session, err := c.CreateCommunity(owner, CommunityOptions{Relays: []string{"wss://relay.example"}})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	if err := session.SetMetadata(ctx, community.Metadata{Name: "Contained"}, c.Now()); err != nil {
+		t.Fatalf("metadata: %v", err)
+	}
+	inv, err := session.CreateInvite(ctx, InviteOptions{Label: "lobby"}, 1_700_000_000_000)
+	if err != nil {
+		t.Fatalf("create invite: %v", err)
+	}
+	link := inv.URL()
+
+	if _, err := session.Refound(ctx, RefoundOptions{Sever: true, At: c.Now()}); err != nil {
+		t.Fatalf("severing refound: %v", err)
+	}
+	if _, err := c.ResolveLink(ctx, link, nostr.SubscriptionOptions{}); !errors.Is(err, invite.ErrRevoked) {
+		t.Fatalf("resolve after sever = %v, want ErrRevoked", err)
+	}
+	list, err := c.LoadInviteList(ctx, owner)
+	if err != nil {
+		t.Fatalf("load list: %v", err)
+	}
+	if len(list.Entries) != 0 || len(list.Tombstones) != 1 || list.Tombstones[0].Token != inv.Token {
+		t.Fatalf("list after sever = %#v", list)
+	}
+	// A link minted at the new epoch stands.
+	fresh, err := session.CreateInvite(ctx, InviteOptions{}, 1_700_000_020_000)
+	if err != nil {
+		t.Fatalf("create link at the new epoch: %v", err)
+	}
+	if _, err := c.ResolveLink(ctx, fresh.URL(), nostr.SubscriptionOptions{}); err != nil {
+		t.Fatalf("resolve fresh link: %v", err)
 	}
 }
 

@@ -84,6 +84,12 @@ func TestOfflineFlow(t *testing.T) {
 
 	// A private channel can be renamed and flipped public, then deleted.
 	secretID := strings.TrimSpace(runOK("channel-create", "--community", communityID, "--name", "secret", "--private"))
+	// Rotating its key is what revokes a leaked invite's read access; the sign
+	// and delivery are offline no-ops here, but the epoch must advance.
+	rekeyed := runOK("channel-rekey", "--community", communityID, "--channel", secretID)
+	if !strings.Contains(rekeyed, "epoch: ") {
+		t.Fatalf("channel-rekey output = %q", rekeyed)
+	}
 	runOK("channel-update", "--community", communityID, "--channel", secretID, "--public", "--name", "renamed")
 	updated := runOK("channels", "--community", communityID)
 	if !strings.Contains(updated, "renamed") || !strings.Contains(updated, "public") {

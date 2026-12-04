@@ -30,7 +30,10 @@ var (
 	ErrNoPool         = errors.New("client: no relay pool configured")
 	ErrNoStore        = errors.New("client: no store configured")
 	ErrUnknownChannel = errors.New("client: unknown channel")
-	ErrBadBundle      = errors.New("client: invalid invite bundle")
+	// ErrChannelNotPrivate reports a rotation of a channel that carries no key,
+	// so it has nothing to rotate (CORD-03 §2).
+	ErrChannelNotPrivate = errors.New("client: channel is not private")
+	ErrBadBundle         = errors.New("client: invalid invite bundle")
 	// ErrNoDmRelays reports that the account has no DM relay set, so it cannot
 	// send or receive NIP-17 direct messages.
 	ErrNoDmRelays = errors.New("client: no DM relays configured")

@@ -281,7 +281,7 @@ func (r Refounding) Build(ctx context.Context) (*RefoundingPublication, error) {
 	if err != nil {
 		return nil, err
 	}
-	channels, err := r.buildChannelRekeys(ctx, rotator, createdAt)
+	channels, err := r.buildChannelRekeys(ctx, createdAt)
 	if err != nil {
 		return nil, err
 	}
@@ -334,50 +334,62 @@ func (r Refounding) buildCompaction() ([]nostr.Event, error) {
 	return Compaction{From: from, To: to}.Compact(r.Heads)
 }
 
-// buildChannelRekeys rotates each listed private channel, sealed under the
-// prior community_root so a losing base branch can still open it (CORD-06 §3).
-func (r Refounding) buildChannelRekeys(ctx context.Context, rotator nostr.PubKey, createdAt nostr.Timestamp) ([]nostr.Event, error) {
-	var wraps []nostr.Event
-	for _, ch := range r.Channels {
-		if len(ch.Members) == 0 {
+// BuildChannelRekey assembles the wraps that rotate one private channel's key
+// under the prior community root, delivering the fresh key to ch.Members
+// (CORD-06 §3). The caller publishes them. A Refounding applies it to every
+// private channel; a standalone rotation applies it to one.
+func BuildChannelRekey(ctx context.Context, rotator nostr.Keyer, priorRoot [32]byte, ch ChannelRekey, at nostr.Timestamp, chunkSize int, vac *Vac) ([]nostr.Event, error) {
+	if len(ch.Members) == 0 {
+		return nil, nil
+	}
+	rotatorPK, err := rotator.GetPublicKey(ctx)
+	if err != nil {
+		return nil, err
+	}
+	newEpoch := ch.Epoch + 1
+	blobs := make([]WrappedBlob, 0, len(ch.Members))
+	seen := make(map[nostr.PubKey]struct{}, len(ch.Members))
+	plain := ChannelBlob{ScopeID: ch.ID, Epoch: newEpoch, NewKey: ch.NewKey}.encode()
+	for _, pk := range ch.Members {
+		if err := validateRecipient(pk); err != nil {
+			return nil, err
+		}
+		if _, ok := seen[pk]; ok {
 			continue
 		}
-		newEpoch := ch.Epoch + 1
-		blobs := make([]WrappedBlob, 0, len(ch.Members))
-		seen := make(map[nostr.PubKey]struct{}, len(ch.Members))
-		plain := ChannelBlob{ScopeID: ch.ID, Epoch: newEpoch, NewKey: ch.NewKey}.encode()
-		for _, pk := range ch.Members {
-			if err := validateRecipient(pk); err != nil {
-				return nil, err
-			}
-			if _, ok := seen[pk]; ok {
-				continue
-			}
-			seen[pk] = struct{}{}
-			blob, err := wrapBlob(ctx, plain, r.Refounder, pk)
-			if err != nil {
-				return nil, err
-			}
-			blobs = append(blobs, blob)
-		}
-		chunks, err := RekeyRumor{
-			Rotator:   rotator,
-			ScopeID:   ch.ID,
-			NewEpoch:  newEpoch,
-			PrevEpoch: ch.Epoch,
-			PrevKey:   ch.PrevKey,
-			Blobs:     blobs,
-			ChunkSize: r.ChunkSize,
-			Vac:       r.Vac,
-		}.Build(createdAt)
+		seen[pk] = struct{}{}
+		blob, err := wrapBlob(ctx, plain, rotator, pk)
 		if err != nil {
 			return nil, err
 		}
-		keys, err := channelRekeyKeys(r.From.CommunityRoot, ch.ID, newEpoch)
-		if err != nil {
-			return nil, err
-		}
-		channelWraps, err := wrapRekeyChunks(ctx, chunks, r.Refounder, keys)
+		blobs = append(blobs, blob)
+	}
+	chunks, err := RekeyRumor{
+		Rotator:   rotatorPK,
+		ScopeID:   ch.ID,
+		NewEpoch:  newEpoch,
+		PrevEpoch: ch.Epoch,
+		PrevKey:   ch.PrevKey,
+		Blobs:     blobs,
+		ChunkSize: chunkSize,
+		Vac:       vac,
+	}.Build(at)
+	if err != nil {
+		return nil, err
+	}
+	keys, err := channelRekeyKeys(priorRoot, ch.ID, newEpoch)
+	if err != nil {
+		return nil, err
+	}
+	return wrapRekeyChunks(ctx, chunks, rotator, keys)
+}
+
+// buildChannelRekeys rotates each listed private channel, sealed under the
+// prior community_root so a losing base branch can still open it (CORD-06 §3).
+func (r Refounding) buildChannelRekeys(ctx context.Context, createdAt nostr.Timestamp) ([]nostr.Event, error) {
+	var wraps []nostr.Event
+	for _, ch := range r.Channels {
+		channelWraps, err := BuildChannelRekey(ctx, r.Refounder, r.From.CommunityRoot, ch, createdAt, r.ChunkSize, r.Vac)
 		if err != nil {
 			return nil, err
 		}

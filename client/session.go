@@ -3911,6 +3911,105 @@ func (s *Session) MakeChannelPrivate(ctx context.Context, channelID [32]byte, at
 	return err
 }
 
+// RotateChannelKey rotates a private Channel's key to the next epoch and
+// delivers it only to members who may view the Channel (CORD-03 §2). It is the
+// standalone rotation a leaked key or a lost VIEW_CHANNEL needs; a Refounding
+// rotates every private Channel at once (CORD-06 §3).
+//
+// The rotator must hold MANAGE_CHANNELS and the current key. The old Chat Plane
+// scope is retained, so history encrypted under the outgoing key stays
+// readable. Returns the new channel epoch.
+func (s *Session) RotateChannelKey(ctx context.Context, channelID [32]byte, at wire.Millis) (uint64, error) {
+	ts, err := timestamp(at)
+	if err != nil {
+		return 0, err
+	}
+	keyer, err := s.authorKeyer()
+	if err != nil {
+		return 0, err
+	}
+
+	s.mu.Lock()
+	current, ok := s.channels[channelID]
+	meta, known := s.state.Channel[channelID]
+	if !known || !ok {
+		s.mu.Unlock()
+		return 0, ErrUnknownChannel
+	}
+	if meta.Deleted {
+		s.mu.Unlock()
+		return 0, community.ErrChannelDeleted
+	}
+	if !current.Private || current.Key == nil {
+		s.mu.Unlock()
+		return 0, ErrChannelNotPrivate
+	}
+	vac := s.controlVac()
+	if s.account != s.access.Identity.Owner && vac == nil {
+		s.mu.Unlock()
+		return 0, ErrNotStaff
+	}
+	if !s.state.CanInChannel(s.account, channelID, community.PermManageChannels) {
+		s.mu.Unlock()
+		return 0, ErrNotStaff
+	}
+	// The next epoch must continue the channel's chain: adopters accept only
+	// ch.Epoch+1 with a matching prevcommit.
+	nextEpoch := current.Epoch + 1
+	members := s.state.Guest.Memberlist()
+	recipients := members
+	if s.state.Roster.RolesV2Active() {
+		recipients = s.channelViewersLocked(members, channelID)
+	}
+	s.mu.Unlock()
+
+	newKey, err := community.NewChannelKey()
+	if err != nil {
+		return 0, err
+	}
+	// Seal the rotation under the prior community root (CORD-06 §3), the root
+	// adopters derive their read key from; the prevcommit names the channel key
+	// the rotator held, so an adopter must already hold it.
+	wraps, err := community.BuildChannelRekey(ctx, keyer, s.access.CommunityRoot, community.ChannelRekey{
+		ID:      channelID,
+		Epoch:   current.Epoch,
+		PrevKey: *current.Key,
+		NewKey:  newKey,
+		Members: recipients,
+	}, ts, 0, vac)
+	if err != nil {
+		return 0, err
+	}
+	for _, wrap := range wraps {
+		if err := s.client.publishEvent(ctx, s.relays, wrap); err != nil {
+			return 0, err
+		}
+	}
+
+	updated := current
+	updated.Key = &newKey
+	updated.Epoch = nextEpoch
+	if err := s.AddChannel(updated); err != nil {
+		return 0, err
+	}
+	s.mu.Lock()
+	s.state.PrivateEpoch[channelID] = nextEpoch
+	s.mu.Unlock()
+
+	// Republish the sealed metadata under the new key; a legacy Channel keeps
+	// its plain form and has nothing to reseal. The key itself already rotated,
+	// so a reseal failure is reported but does not undo the rotation.
+	if err := s.resealChannelAfterRekey(ctx, current, updated, at); err != nil {
+		s.emitError("channel-rotate", err)
+	}
+	s.mu.Lock()
+	if err := s.state.OpenSealedChannel(channelID, newKey); err != nil {
+		s.emitError("channel-seal", err)
+	}
+	s.mu.Unlock()
+	return nextEpoch, nil
+}
+
 func ptr32(id [32]byte) *[32]byte { return &id }
 
 // applyAccessDeliveryOpened dispatches one opened access-plane delivery by

@@ -147,6 +147,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return e.channelDelete(ctx, cmdArgs)
 	case "channel-move":
 		return e.channelMove(ctx, cmdArgs)
+	case "channel-rekey":
+		return e.channelRekey(ctx, cmdArgs)
 	case "send":
 		return e.send(ctx, cmdArgs)
 	case "metadata":
@@ -491,6 +493,33 @@ func (e *env) channelDelete(ctx context.Context, args []string) int {
 	if err := session.DeleteChannel(ctx, channelID, e.client.Now()); err != nil {
 		return e.fail("channel-delete", err)
 	}
+	return 0
+}
+
+// channelRekey rotates a private channel's key to the next epoch and delivers
+// it only to members who may view the channel (CORD-03 §2). Use it after a link
+// that carried the channel's key leaked: revoking the link does not revoke the
+// key, the rotation does.
+func (e *env) channelRekey(ctx context.Context, args []string) int {
+	fs := e.flagSet("channel-rekey")
+	communityHex := fs.String("community", "", "community id (hex)")
+	channelHex := fs.String("channel", "", "private channel id (hex)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	session, err := e.sessionFor(ctx, *communityHex)
+	if err != nil {
+		return e.fail("channel-rekey", err)
+	}
+	channelID, err := parseHex32(*channelHex)
+	if err != nil {
+		return e.fail("channel-rekey", err)
+	}
+	epoch, err := session.RotateChannelKey(ctx, channelID, e.client.Now())
+	if err != nil {
+		return e.fail("channel-rekey", err)
+	}
+	fmt.Fprintf(e.stdout, "epoch: %d\n", epoch)
 	return 0
 }
 

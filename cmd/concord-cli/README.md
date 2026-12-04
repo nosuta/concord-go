@@ -141,6 +141,20 @@ Terminally delete a channel (its id can never be reused).
 concord-cli channel-delete --community aeb5...6287 --channel d57a...20be
 ```
 
+### `channel-rekey`
+
+Rotate a private channel's key to the next epoch and deliver it only to
+members who may view the channel. Revoking an invite link does **not** revoke
+the channel keys it handed out; this is how a leaked key is retired. On a
+Roles v2 community the recipients are the members whose `VIEW_CHANNEL` holds
+(plus the rotator and owner); a legacy community has no per-channel standing,
+so every member receives the next key.
+
+```sh
+concord-cli channel-rekey --community aeb5...6287 --channel d57a...20be
+# epoch: 2
+```
+
 ### `send`
 
 Send a chat message to a channel. When the Community has a disappearing

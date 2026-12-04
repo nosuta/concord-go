@@ -2,12 +2,128 @@ package client
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/nosuta/concord-go/pkg/community"
 	"github.com/nosuta/concord-go/pkg/store"
 	"github.com/nosuta/nostr"
 )
+
+// TestRotateChannelKeyFollowsViewPermission covers the standalone rotation
+// (CORD-03 §2): a leaked key or a lost VIEW_CHANNEL can be revoked for one
+// private channel without a whole-community Refounding, and the next key goes
+// only to viewers.
+func TestRotateChannelKeyFollowsViewPermission(t *testing.T) {
+	ctx := context.Background()
+	c, session := newOwnerSession(t)
+	if _, err := session.PublishGenesis(ctx, "Testville", 1_700_000_000_000); err != nil {
+		t.Fatalf("genesis: %v", err)
+	}
+	ch, err := session.CreateChannel(ctx, community.ChannelDefinition{
+		Name:    "secret",
+		Private: true,
+	}, 1_700_000_001_000)
+	if err != nil {
+		t.Fatalf("create private channel: %v", err)
+	}
+	public, err := session.CreateChannel(ctx, community.ChannelDefinition{Name: "general"}, 1_700_000_001_500)
+	if err != nil {
+		t.Fatalf("create public channel: %v", err)
+	}
+
+	viewerKey := nostr.SecretKey{4}
+	viewer := viewerKey.Public()
+	outsiderKey := nostr.SecretKey{5}
+	for _, sk := range []nostr.SecretKey{viewerKey, outsiderKey} {
+		if _, err := c.AddAccount(sk); err != nil {
+			t.Fatalf("add account: %v", err)
+		}
+		wrap := guestbookWrap(t, session.Access(),
+			guestbookRumor(t, sk, community.KindJoinLeave, "join", 1_700_000_002_000), sk)
+		if err := session.ApplyOpened(ctx, community.PlaneGuestbook, [32]byte{},
+			openGuestbook(t, session.Access(), wrap)); err != nil {
+			t.Fatalf("apply join: %v", err)
+		}
+	}
+	if err := session.SetChannelOverwrite(ctx, ch.ID, community.ACLMember,
+		[32]byte(viewer), community.PermViewChannel, 0, 1_700_000_003_000); err != nil {
+		t.Fatalf("grant view: %v", err)
+	}
+	prior := session.Access()
+	oldKey := *ch.Key
+
+	epoch, err := session.RotateChannelKey(ctx, ch.ID, 1_700_000_004_000)
+	if err != nil {
+		t.Fatalf("rotate: %v", err)
+	}
+	if epoch != ch.Epoch+1 {
+		t.Fatalf("epoch = %d, want %d", epoch, ch.Epoch+1)
+	}
+	rotated, ok := session.ChannelMetadata(ch.ID)
+	if !ok || rotated.Name != "secret" {
+		t.Fatalf("metadata after rotation = %+v (ok=%v)", rotated, ok)
+	}
+	if rotated.SealedEpoch != epoch {
+		t.Fatalf("sealed epoch = %d, want %d", rotated.SealedEpoch, epoch)
+	}
+	held := session.Channels()
+	var heldKey *[32]byte
+	for _, candidate := range held {
+		if candidate.ID == ch.ID {
+			heldKey = candidate.Key
+		}
+	}
+	if heldKey == nil || *heldKey == oldKey {
+		t.Fatal("owner key did not rotate")
+	}
+
+	adopt := func(sk nostr.SecretKey) (*Session, int, uint64) {
+		t.Helper()
+		memberSession, err := c.OpenSession(sk.Public(), memberView(prior))
+		if err != nil {
+			t.Fatalf("member session: %v", err)
+		}
+		if err := memberSession.Load(ctx); err != nil {
+			t.Fatalf("member load: %v", err)
+		}
+		if err := memberSession.AddChannel(community.Channel{
+			ID: ch.ID, Private: true, Key: &oldKey, Epoch: ch.Epoch,
+		}); err != nil {
+			t.Fatalf("member channel: %v", err)
+		}
+		advanced, err := memberSession.AdoptChannelRekeys(ctx)
+		if err != nil {
+			t.Fatalf("adopt: %v", err)
+		}
+		ep := uint64(0)
+		for _, candidate := range memberSession.Channels() {
+			if candidate.ID == ch.ID {
+				ep = candidate.Epoch
+			}
+		}
+		return memberSession, advanced, ep
+	}
+	viewerSession, advanced, got := adopt(viewerKey)
+	if advanced != 1 || got != epoch {
+		t.Fatalf("viewer adoption = %d, epoch %d; want 1, %d", advanced, got, epoch)
+	}
+	outsiderSession, advanced, got := adopt(outsiderKey)
+	if advanced != 0 || got != ch.Epoch {
+		t.Fatalf("outsider adoption = %d, epoch %d; want 0, %d", advanced, got, ch.Epoch)
+	}
+	_ = viewerSession.Close()
+
+	// A public channel has no key to rotate, and a non-staff account may not
+	// rotate one.
+	if _, err := session.RotateChannelKey(ctx, public.ID, 1_700_000_005_000); !errors.Is(err, ErrChannelNotPrivate) {
+		t.Fatalf("rotate public = %v, want ErrChannelNotPrivate", err)
+	}
+	if _, err := outsiderSession.RotateChannelKey(ctx, ch.ID, 1_700_000_006_000); !errors.Is(err, ErrNotStaff) {
+		t.Fatalf("non-staff rotate = %v, want ErrNotStaff", err)
+	}
+	_ = outsiderSession.Close()
+}
 
 // TestRefoundPrivateChannelKeysFollowViewPermission covers CORD-03 §2 with
 // CORD-06 §3: a channel key is the read capability, so a refounding must hand

@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"encoding/hex"
+	"log"
 	"time"
 
 	"github.com/nosuta/concord-go/pkg/communitylist"
@@ -14,6 +15,18 @@ import (
 // context detached from the network budget, so a slow or rejecting relay that
 // consumes the caller's deadline cannot leave the local records half-dropped.
 const localForgetTimeout = 5 * time.Second
+
+// guestbookLeaveTimeout bounds the courtesy Guestbook Leave. It is short and
+// separate from the tombstone publish so a slow or NIP-42-demanding community
+// relay cannot consume the whole leave budget and leave the durable tombstone
+// unpublished.
+const guestbookLeaveTimeout = 5 * time.Second
+
+// communityListTombstoneTimeout bounds the tombstone publish. It runs detached
+// from the caller's deadline: the RPC may already have timed out (or the user
+// may clear local storage right after leaving), and the tombstone on the relays
+// is then the only thing keeping the community from being re-adopted.
+const communityListTombstoneTimeout = 15 * time.Second
 
 // LeaveCommunity makes the local account depart a community: it publishes the
 // Guestbook Leave (CORD-05 §2) and retires the membership with a Community
@@ -30,20 +43,17 @@ func (c *Client) LeaveCommunity(ctx context.Context, account nostr.PubKey, commu
 		return ErrNoAccount
 	}
 	// Courtesy notice to the community. Ignore its error: an unsupported relay
-	// rejects the Guestbook kind and the user still expects to leave.
+	// rejects the Guestbook kind and the user still expects to leave. Bound it
+	// so it cannot starve the tombstone below.
 	if session, ok := c.SessionFor(account, communityID); ok {
-		_ = session.SendLeave(ctx, at)
+		leaveCtx, cancel := context.WithTimeout(ctx, guestbookLeaveTimeout)
+		_ = session.SendLeave(leaveCtx, at)
+		cancel()
 	}
-	// Retire the membership for the key's other devices. This is best-effort
-	// too: the tombstone is published to the account's own relays (never the
-	// community's), and a relay that rejects it must not block the local leave.
-	tombstone := communitylist.Tombstone{
-		CommunityID: communityID,
-		RemovedAt:   int64(at / 1000),
-	}
-	_ = c.publishCommunityListOutbox(ctx, account, nostr.Timestamp(at/1000), []communitylist.Tombstone{tombstone})
-	// The local cleanup must complete even if the network notices consumed the
-	// caller's deadline (or the caller cancelled): detach it.
+	// Drop the local records first, so a process exit during the (networked)
+	// tombstone publish cannot leave the community open locally. The local
+	// cleanup must complete even if the network notices consumed the caller's
+	// deadline (or the caller cancelled): detach it.
 	forgetCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), localForgetTimeout)
 	defer cancel()
 	if err := c.forgetCommunity(forgetCtx, account, communityID); err != nil {
@@ -52,7 +62,23 @@ func (c *Client) LeaveCommunity(ctx context.Context, account nostr.PubKey, commu
 	// Record the leave locally too. A relay that still serves the pre-leave
 	// Community List must not resurrect the community on the next background
 	// sync, even when no relay accepted the tombstone.
+	tombstone := communitylist.Tombstone{
+		CommunityID: communityID,
+		RemovedAt:   int64(at / 1000),
+	}
 	_ = c.addLocalTombstones(forgetCtx, account, tombstone)
+
+	// Retire the membership for the key's other devices. This must not depend
+	// on the caller's deadline: the RPC/bridge may time out, yet the relay copy
+	// is what stops a fresh login (with cleared local storage) from re-adopting
+	// the community. Publish to every relay that may hold the pre-leave list
+	// (the account's own relays and the stock dictionary relays), never to the
+	// community's relays.
+	tombCtx, cancelTomb := context.WithTimeout(context.WithoutCancel(ctx), communityListTombstoneTimeout)
+	if err := c.publishCommunityListPersonal(tombCtx, account, nostr.Timestamp(at/1000), []communitylist.Tombstone{tombstone}); err != nil {
+		log.Printf("concord: leave tombstone for community %x was not published: %v", communityID, err)
+	}
+	cancelTomb()
 	return nil
 }
 
@@ -84,9 +110,8 @@ func (c *Client) ForgetAccount(ctx context.Context, account nostr.PubKey, at wir
 			RemovedAt:   int64(at / 1000),
 		})
 	}
-	// Best-effort: the local records are dropped even if no relay accepts the
-	// tombstone, so deleting an account on an unsupported relay still works.
-	_ = c.publishCommunityListOutbox(ctx, account, nostr.Timestamp(at/1000), tombstones)
+	// Drop the local records first, so a process exit during the networked
+	// tombstone publish cannot leave the account's communities open.
 	forgetCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), localForgetTimeout)
 	defer cancel()
 	for _, id := range ids {
@@ -94,6 +119,14 @@ func (c *Client) ForgetAccount(ctx context.Context, account nostr.PubKey, at wir
 			return err
 		}
 	}
+	// Best-effort: the local records are dropped even if no relay accepts the
+	// tombstone, so deleting an account on an unsupported relay still works.
+	// Detached from the caller's deadline for the same reason as a leave.
+	tombCtx, cancelTomb := context.WithTimeout(context.WithoutCancel(ctx), communityListTombstoneTimeout)
+	if err := c.publishCommunityListPersonal(tombCtx, account, nostr.Timestamp(at/1000), tombstones); err != nil {
+		log.Printf("concord: account-forget tombstones not published: %v", err)
+	}
+	cancelTomb()
 	return nil
 }
 

@@ -43,25 +43,30 @@ func (c *Client) publishCommunityList(ctx context.Context, account nostr.PubKey,
 	return c.publishCommunityListTo(ctx, account, at, extra, relays)
 }
 
-// publishCommunityListOutbox is publishCommunityList restricted to the
-// account's own write relays (its outbox). A leave/forget is a personal
-// membership change: it belongs on the account's relays, not on community
-// relays that may demand a NIP-42 auth this account cannot satisfy, and an
-// auth-required relay must not block the user from departing.
-func (c *Client) publishCommunityListOutbox(ctx context.Context, account nostr.PubKey, at nostr.Timestamp, extra []communitylist.Tombstone) error {
-	return c.publishCommunityListTo(ctx, account, at, extra, c.outboxOnlyRelays(ctx, account))
+// publishCommunityListPersonal republishes the account's Community List to the
+// relays that may already hold a copy: the account's own relays (configured,
+// signer, NIP-65 write) plus the stock dictionary relays. A leave/forget must
+// reach every such copy, otherwise a fresh device with no local leave record
+// (cleared storage) reads the pre-leave list from a relay the tombstone never
+// reached and re-adopts the community.
+//
+// Community relays are deliberately excluded: a personal change does not belong
+// there, they may demand a NIP-42 auth this account cannot satisfy, and a fresh
+// login never reads them before joining.
+func (c *Client) publishCommunityListPersonal(ctx context.Context, account nostr.PubKey, at nostr.Timestamp, extra []communitylist.Tombstone) error {
+	return c.publishCommunityListTo(ctx, account, at, extra, c.personalListRelays(ctx, account))
 }
 
-// outboxOnlyRelays is the relay set for a personal, non-membership change such
-// as a rail reorder: the account's own NIP-65 write relays, or the configured
-// relays when it advertises none. Community relays are deliberately excluded —
-// a personal preference does not belong on a community's relays, and it must
-// not be blocked by the authority (NIP-42) they may demand.
-func (c *Client) outboxOnlyRelays(ctx context.Context, account nostr.PubKey) []string {
-	if write := c.accountWriteRelays(ctx, account); len(write) > 0 {
-		return write
-	}
-	return mergeRelays(c.cfg.Relays)
+// personalListRelays is the relay set for a personal Community List change
+// (leave, forget, rail reorder): the account's own relays and the stock
+// dictionary relays, never the community's.
+func (c *Client) personalListRelays(ctx context.Context, account nostr.PubKey) []string {
+	return mergeRelays(
+		c.cfg.Relays,
+		c.signerRelaysFor(account),
+		c.accountWriteRelays(ctx, account),
+		invite.StockRelays,
+	)
 }
 
 // publishCommunityListTo republishes the account's Community List to an
@@ -80,6 +85,13 @@ func (c *Client) publishCommunityListTo(ctx context.Context, account nostr.PubKe
 	cancel()
 	if err != nil {
 		return err
+	}
+	// Addressable events are replaced by created_at. A rapid second write (or a
+	// writer with clock skew) can carry the same or an older timestamp, which a
+	// relay may ignore — a leave tombstone would then never replace the list.
+	// Keep the next write strictly newer than every fragment just read.
+	if merged.CreatedAt >= at {
+		at = merged.CreatedAt + 1
 	}
 	entries := make(map[[32]byte]communitylist.Entry, len(merged.Entries))
 	for _, entry := range merged.Entries {
@@ -141,7 +153,12 @@ func (c *Client) publishCommunityListTo(ctx context.Context, account nostr.PubKe
 		if err != nil {
 			return err
 		}
-		if err := c.publishEventBestEffort(ctx, relays, event); err != nil {
+		// Reach every relay that may hold a copy, not just the first that
+		// accepts: a later leave tombstone must replace the list everywhere, and
+		// a fresh login reads the stock relays. Best-effort publish cancels the
+		// remaining relay attempts as soon as one succeeds, which can leave an
+		// older copy standing where it is then re-adopted.
+		if err := c.publishEventToAll(ctx, relays, event); err != nil {
 			return err
 		}
 	}
@@ -656,10 +673,10 @@ func (c *Client) MoveCommunity(ctx context.Context, account nostr.PubKey, id, be
 	if err := c.persistCommunityOrder(ctx, id, account, key, now); err != nil {
 		return err
 	}
-	// Best-effort republish to the account's outbox only: the rail order is
-	// personal, belongs on its own relays rather than any community's, and the
-	// local value is already persisted. A relay that rejects the list (or an
+	// Best-effort republish to the account's own relays and the stock
+	// dictionary relays (never a community's): the rail order is personal, and
+	// the local value is already persisted. A relay that rejects the list (or an
 	// external account that cannot sign NIP-42) must not fail the reorder.
-	_ = c.publishCommunityListTo(ctx, account, at, nil, c.outboxOnlyRelays(ctx, account))
+	_ = c.publishCommunityListTo(ctx, account, at, nil, c.personalListRelays(ctx, account))
 	return nil
 }

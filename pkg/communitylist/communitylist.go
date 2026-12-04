@@ -556,6 +556,11 @@ func Merge(fragments []Fragment) Fragment {
 		}
 	}
 	out.Frags = chosenFrags
+	// The aggregate is as new as its newest fragment. Callers use this to make
+	// the next replaceable write strictly newer, so a relay cannot keep serving
+	// the copy it already has (a leave tombstone must not lose a created_at
+	// tie, including against a clock-skewed writer).
+	out.CreatedAt = chosenAge
 	if len(out.Custom) == 0 {
 		out.Custom = nil
 	}

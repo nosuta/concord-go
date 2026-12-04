@@ -176,6 +176,10 @@ func TestMergeFragsNewestGoverns(t *testing.T) {
 	if merged.Frags != 1 {
 		t.Fatalf("frags = %d, want the newest (1)", merged.Frags)
 	}
+	// The next replaceable write uses this to move past every fragment read.
+	if merged.CreatedAt != 200 {
+		t.Fatalf("created_at = %d, want 200", merged.CreatedAt)
+	}
 }
 
 func TestEncodeOpenEvent(t *testing.T) {

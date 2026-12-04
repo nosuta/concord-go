@@ -85,8 +85,11 @@ func TestStateSnapshotRoundTrip(t *testing.T) {
 	mustApply(ban.Rumor)
 
 	// Guestbook: the joiner and the rogue both join; the ban subtracts one
-	// from the Complete Memberlist but not from the coalesced state.
-	if err := st.Guest.Apply(gbRumor(t, joiner, KindJoinLeave, "join", 100, 0)); err != nil {
+	// from the Complete Memberlist but not from the coalesced state. The
+	// joiner carries an invite attribution the snapshot must preserve.
+	inviteCreator := nostr.SecretKey{6}
+	attribution := nostr.Tag{"invite", inviteCreator.Public().Hex(), "lobby"}
+	if err := st.Guest.Apply(gbRumor(t, joiner, KindJoinLeave, "join", 100, 0, attribution)); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.Guest.Apply(gbRumor(t, rogue, KindJoinLeave, "join", 100, 42)); err != nil {
@@ -176,6 +179,13 @@ func TestStateSnapshotRoundTrip(t *testing.T) {
 		if wantOK != haveOK || !reflect.DeepEqual(want, have) {
 			t.Fatalf("guestbook state(%s) mismatch: got %+v/%v want %+v/%v", pk.Hex(), have, haveOK, want, wantOK)
 		}
+	}
+	if !reflect.DeepEqual(st.Guest.InviteAttributionsEver(), got.Guest.InviteAttributionsEver()) {
+		t.Fatalf("invite attributions mismatch:\n got %+v\nwant %+v",
+			got.Guest.InviteAttributionsEver(), st.Guest.InviteAttributionsEver())
+	}
+	if got.Guest.InviteAttributionsEver()[joiner.Public()].Creator != inviteCreator.Public() {
+		t.Fatal("joiner invite attribution did not survive the snapshot")
 	}
 	if len(got.Guest.grantChains[grantEID]) != 1 {
 		t.Fatal("restored guestbook must carry the mirrored Grant chain")

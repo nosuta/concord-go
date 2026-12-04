@@ -673,3 +673,35 @@ func TestGuestbookSnapshotEnvelopeIntegrity(t *testing.T) {
 		t.Fatal("seal author must be the refounder and rumor id must verify")
 	}
 }
+
+// TestGuestbookInviteAttributionSurvivesLeave covers cumulative per-link
+// counts: a Leave must not erase the attribution its Join carried, and a
+// current-member view still excludes the departed member.
+func TestGuestbookInviteAttributionSurvivesLeave(t *testing.T) {
+	owner := nostr.SecretKey{1}
+	access, err := NewAccess(owner.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	g := NewGuestbookFold(wire.Millis(1_000_000), NewRoster(access.Identity.ID, owner.Public()), owner.Public())
+	member := nostr.SecretKey{3}
+	creator := nostr.SecretKey{4}
+	attr := nostr.Tag{"invite", creator.Public().Hex(), "lobby"}
+	if err := g.Apply(gbRumor(t, member, KindJoinLeave, "join", 100, 0, attr)); err != nil {
+		t.Fatal(err)
+	}
+	if len(g.InviteAttributions()) != 1 {
+		t.Fatal("the joining member should count as present")
+	}
+	if err := g.Apply(gbRumor(t, member, KindJoinLeave, "leave", 200, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if len(g.InviteAttributions()) != 0 {
+		t.Fatal("a departed member must not count as current")
+	}
+	ever := g.InviteAttributionsEver()
+	got, ok := ever[member.Public()]
+	if !ok || got.Creator != creator.Public() || got.Label != "lobby" {
+		t.Fatalf("cumulative attribution = %+v (ok=%v)", got, ok)
+	}
+}

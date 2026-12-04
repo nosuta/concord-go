@@ -58,15 +58,21 @@ func TestInviteJoinCountsTallyAttribution(t *testing.T) {
 
 	counts := session.InviteJoinCounts()
 	want := []InviteJoinCount{
-		{Creator: creator, Label: "lobby", Members: 1},
-		{Creator: creator, Label: "other", Members: 1},
+		{Creator: creator, Label: "lobby", Members: 1, Total: 1},
+		{Creator: creator, Label: "other", Members: 1, Total: 1},
 	}
 	if !reflect.DeepEqual(counts, want) {
 		t.Fatalf("counts = %#v, want %#v", counts, want)
 	}
 
+	// Alice's Leave keeps the attribution for the cumulative total while the
+	// current member count for "lobby" drops to zero.
 	apply(aliceKey, "leave", nostr.Tags{}, 1_700_000_004_000)
-	if got := session.InviteJoinCounts(); len(got) != 1 || got[0].Label != "other" {
-		t.Fatalf("counts after leave = %#v", got)
+	want = []InviteJoinCount{
+		{Creator: creator, Label: "other", Members: 1, Total: 1},
+		{Creator: creator, Label: "lobby", Members: 0, Total: 1},
+	}
+	if got := session.InviteJoinCounts(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("counts after leave = %#v, want %#v", got, want)
 	}
 }

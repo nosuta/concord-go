@@ -332,7 +332,7 @@ func TestHeldPostStaysOutOfHistoryInWriterWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 	session.mu.Lock()
-	if err := session.applyEditionLocked(ctx, rumor); err != nil {
+	if err := session.applyEditionLocked(ctx, rumor, true); err != nil {
 		session.mu.Unlock()
 		t.Fatal(err)
 	}

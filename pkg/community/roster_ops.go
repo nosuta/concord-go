@@ -113,6 +113,12 @@ func (g Grant) Encode() ([]byte, error) {
 	return json.Marshal(out)
 }
 
+// DecodeGrant parses the vsk 3 content into a Grant. It is the inverse of
+// Grant.Encode for readers that inspect an edition before folding it.
+func DecodeGrant(content []byte) (Grant, error) {
+	return decodeGrant(content)
+}
+
 // GrantRumor builds the relay-ready vsk 3 edition rumor for a grant or
 // revoke, at the member's derived Grant coordinate (CORD-04 §2).
 func GrantRumor(actor nostr.PubKey, communityID [32]byte, grant Grant, version uint64, prev *[32]byte, vac *Vac, createdAt nostr.Timestamp) (nostr.Event, error) {

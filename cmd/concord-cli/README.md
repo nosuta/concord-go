@@ -144,11 +144,12 @@ concord-cli channel-delete --community aeb5...6287 --channel d57a...20be
 ### `channel-rekey`
 
 Rotate a private channel's key to the next epoch and deliver it only to
-members who may view the channel. Revoking an invite link does **not** revoke
-the channel keys it handed out; this is how a leaked key is retired. On a
-Roles v2 community the recipients are the members whose `VIEW_CHANNEL` holds
-(plus the rotator and owner); a legacy community has no per-channel standing,
-so every member receives the next key.
+members who may view the channel. `invite --revoke` already rotates the keys a
+link vended (see below); use this command for a leaked key with no link to
+blame, or to retry a rotation the revoke could not perform. On a Roles v2
+community the recipients are the members whose `VIEW_CHANNEL` holds (plus the
+rotator and owner); a legacy community has no per-channel standing, so every
+member receives the next key.
 
 ```sh
 concord-cli channel-rekey --community aeb5...6287 --channel d57a...20be
@@ -235,6 +236,16 @@ Remove a member (publishes an authorized Guestbook Kick).
 concord-cli --relay wss://relay.example kick --community aeb5...6287 --member 9c01...44be
 ```
 
+`grant`, `ban`, `kick` and `role-update` print a warning on stderr when a
+private channel's key is still held by members the change cut off. The change
+cannot recall the key; rotate the named channel with `channel-rekey`.
+
+Conversely, when a change *grants* view, the session that made it immediately
+delivers the current key to the newly entitled members (CORD-03 §5). A join is
+answered the same way by the owner or the invite's attributed creator while
+their session is running; the `Backfill access` control remains available for
+retries.
+
 ### `metadata`
 
 Publish a Community-metadata edition. `--timer <seconds>` sets the CORD-08
@@ -298,15 +309,44 @@ concord-cli invite --community aeb5...6287 --label staff --channel 1f2c...9ab1
 # behind the community's current epoch needs --refresh before it can carry new
 # joiners across a Refounding.
 concord-cli invite --community aeb5...6287 --list
-# 7d1e... lobby epoch=0 created=1700000000000 channels=0 state=live
+# 7d1e... lobby epoch=0 created=1700000000000 channels=- joined=0/0 state=live
+# private channels print by name; joined=current/cumulative
 
 # Re-seal a link at the current epoch. The URL does not change, so a link
 # already shared keeps working after a Refounding (CORD-06 §3).
 concord-cli invite --community aeb5...6287 --refresh 7d1e...
 
-# Tombstone a link. A Severing Refounding does this automatically.
+# Tombstone a link. By default the keys of the private channels it vended are
+# rotated too, so copies already extracted from the bundle stop opening new
+# messages. Other live links that vend a rotated channel are re-sealed with the
+# new key (printed as "refreshed"). A Severing Refounding retires links
+# automatically.
 concord-cli invite --community aeb5...6287 --revoke 7d1e...
+# revoked: 7d1e...
+# rotated: 1f2c...9ab1 epoch=2
+# refreshed: 5a9b...
+
+# --rotate=false keeps the current channel keys (for example when the link
+# never left your control and rotating would only churn the membership).
+concord-cli invite --community aeb5...6287 --revoke 7d1e... --rotate=false
 ```
+
+A rotation can be skipped when the revoker lacks `MANAGE_CHANNELS`, no longer
+holds the channel key, or the channel was deleted; the link is still revoked
+and the command prints `not rotated: <id>: <reason>` so you can retry with
+`channel-rekey`.
+
+If the local Invite List was lost, the account's Registry can still name signers
+whose token is gone. `--list` prints them, and `--forget` removes one from the
+Registry so it no longer keeps the Community Public:
+
+```sh
+concord-cli invite --community aeb5...6287 --forget 5a9b...
+# forgot: 5a9b...
+```
+
+The bundle itself cannot be revoked without its signer secret; a severing
+Refounding or channel-key rotation is what retires its keys.
 
 ### `join`
 

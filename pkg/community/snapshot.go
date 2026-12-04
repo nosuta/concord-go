@@ -13,7 +13,7 @@ import (
 // stateSnapshotVersion is the on-disk format revision. Bump it on any change
 // so a caller can fall back to a full re-fold; adding a field changes what a
 // stale snapshot would silently drop on the next edit.
-const stateSnapshotVersion = 2
+const stateSnapshotVersion = 3
 
 var (
 	// ErrSnapshotFormat reports a snapshot that cannot be decoded.
@@ -113,13 +113,19 @@ func (s *State) Snapshot() ([]byte, error) {
 	}
 	snap.Guest.States = make(map[string]memberEntrySnapshot, len(s.Guest.states))
 	for pk, entry := range s.Guest.states {
+		inviteCreator := ""
+		if entry.state.inviteCreator != (nostr.PubKey{}) {
+			inviteCreator = hex32(entry.state.inviteCreator)
+		}
 		snap.Guest.States[hex32(pk)] = memberEntrySnapshot{
-			Present:    entry.state.present,
-			Time:       entry.state.time,
-			Kicked:     entry.state.kicked,
-			Snapshot:   entry.state.snapshot,
-			SnapshotBy: hex32(entry.state.snapshotBy),
-			RumorID:    entry.rumorID.Hex(),
+			Present:       entry.state.present,
+			Time:          entry.state.time,
+			Kicked:        entry.state.kicked,
+			Snapshot:      entry.state.snapshot,
+			SnapshotBy:    hex32(entry.state.snapshotBy),
+			RumorID:       entry.rumorID.Hex(),
+			InviteCreator: inviteCreator,
+			InviteLabel:   entry.state.inviteLabel,
 		}
 	}
 	snap.Guest.Timeouts = make(map[string]moderationSnap, len(s.Guest.timeouts))
@@ -433,6 +439,11 @@ type memberEntrySnapshot struct {
 	Snapshot   bool        `json:"snapshot,omitempty"`
 	SnapshotBy string      `json:"snapshot_by,omitempty"`
 	RumorID    string      `json:"rumor_id"`
+	// InviteCreator/InviteLabel keep the last Join's per-link attribution so
+	// cumulative counts survive a warm restore. Optional: older snapshots and
+	// snapshot-seeded members carry none.
+	InviteCreator string `json:"invite_creator,omitempty"`
+	InviteLabel   string `json:"invite_label,omitempty"`
 }
 
 type banlistSnapshot struct {
@@ -692,13 +703,23 @@ func decodeGuestbook(gs guestbookSnapshot, roster *Roster) (*GuestbookFold, erro
 		if err != nil {
 			return nil, fmt.Errorf("%w: guestbook rumor id: %v", ErrSnapshotFormat, err)
 		}
+		var inviteCreator nostr.PubKey
+		if ms.InviteCreator != "" {
+			creator, err := parseHex32(ms.InviteCreator)
+			if err != nil {
+				return nil, fmt.Errorf("%w: guestbook invite creator: %v", ErrSnapshotFormat, err)
+			}
+			inviteCreator = nostr.PubKey(creator)
+		}
 		guest.states[nostr.PubKey(pk)] = &memberEntry{
 			state: memberState{
-				present:    ms.Present,
-				time:       ms.Time,
-				kicked:     ms.Kicked,
-				snapshot:   ms.Snapshot,
-				snapshotBy: snapshotBy,
+				present:       ms.Present,
+				time:          ms.Time,
+				kicked:        ms.Kicked,
+				snapshot:      ms.Snapshot,
+				snapshotBy:    snapshotBy,
+				inviteCreator: inviteCreator,
+				inviteLabel:   ms.InviteLabel,
 			},
 			rumorID: nostr.ID(rumorID),
 		}

@@ -2,6 +2,7 @@ package invite
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -531,6 +532,46 @@ func InviteListEvent(list InviteList, self nostr.SecretKey, createdAt nostr.Time
 		return nostr.Event{}, err
 	}
 	return ev, nil
+}
+
+// InviteListEventWith seals the list NIP-44 to self and signs it through a
+// keyer, for accounts whose secret is not in this process (NIP-46). It is the
+// published copy a new device recovers when its local list is lost.
+func InviteListEventWith(ctx context.Context, list InviteList, self nostr.PubKey, keyer nostr.Keyer, createdAt nostr.Timestamp) (nostr.Event, error) {
+	plain, err := list.Encode()
+	if err != nil {
+		return nostr.Event{}, err
+	}
+	content, err := keyer.Encrypt(ctx, string(plain), self)
+	if err != nil {
+		return nostr.Event{}, err
+	}
+	ev := nostr.Event{
+		Kind:      KindInviteList,
+		PubKey:    self,
+		CreatedAt: createdAt,
+		Content:   content,
+	}
+	if err := keyer.SignEvent(ctx, &ev); err != nil {
+		return nostr.Event{}, err
+	}
+	return ev, nil
+}
+
+// OpenInviteListEventWith decrypts a self-addressed Invite List through a
+// keyer, the counterpart to InviteListEventWith.
+func OpenInviteListEventWith(ctx context.Context, ev nostr.Event, self nostr.PubKey, keyer nostr.Keyer) (InviteList, error) {
+	if ev.Kind != KindInviteList || !ev.CheckID() || !ev.VerifySignature() {
+		return InviteList{}, fmt.Errorf("%w: not a signed invite list", ErrInviteList)
+	}
+	if ev.PubKey != self {
+		return InviteList{}, fmt.Errorf("%w: list is not addressed to the holder", ErrInviteList)
+	}
+	plain, err := keyer.Decrypt(ctx, ev.Content, ev.PubKey)
+	if err != nil {
+		return InviteList{}, fmt.Errorf("%w: cannot open list: %v", ErrInviteList, err)
+	}
+	return DecodeInviteList([]byte(plain))
 }
 
 // OpenInviteListEvent decrypts and validates a self-addressed Invite List.

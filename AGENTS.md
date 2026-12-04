@@ -147,6 +147,13 @@ consistent when you touch the store or session fold:
   (`client/client.go` `LoadInviteList`/`SaveInviteList`); a legacy plaintext
   blob still reads, and a sealed blob without the key fails closed. Frontends
   own the 32-byte key (CLI: the account secret; GUI: the app at-rest key).
+  `SaveInviteList` also republishes the list as a NIP-44-to-self kind 13303
+  event on the configured relays, and `LoadInviteList` merges that copy back at
+  most once per 10 minutes (`client/invitelist_sync.go`): a fresh device or a
+  lost local blob rebuilds the tokens and signer secrets. If a signer survives
+  in the account's Registry with no local token, the list shows it as an orphan
+  and `ForgetInviteLink` removes it from the Registry (the bundle itself cannot
+  be revoked without its secret).
 - `events.rumor` (SQLite column) — the decrypted rumor of a stored chat wrap,
   written once when the wrap is first opened and verified (`ApplyOpened` and the
   `queryOpened` read helper, `client/session.go`; STORE_TODO S2). A read returns

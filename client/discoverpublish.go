@@ -60,6 +60,13 @@ func (c *Client) PublishDiscoverListing(ctx context.Context, account nostr.PubKe
 // 3314, which is how DiscoverPage asks relays for deletions. Only the
 // announcement's author can remove it.
 func (c *Client) RemoveDiscoverListing(ctx context.Context, account nostr.PubKey, announcementID nostr.ID, at wire.Millis) (nostr.Event, error) {
+	return c.RemoveDiscoverListings(ctx, account, []nostr.ID{announcementID}, at)
+}
+
+// RemoveDiscoverListings un-lists several of the account's own announcements
+// with one NIP-09 deletion. Deleting only the newest duplicate would let an
+// older listing stand again, so callers pass every announcement for a link.
+func (c *Client) RemoveDiscoverListings(ctx context.Context, account nostr.PubKey, announcementIDs []nostr.ID, at wire.Millis) (nostr.Event, error) {
 	if c.cfg.Pool == nil {
 		return nostr.Event{}, ErrNoPool
 	}
@@ -67,8 +74,20 @@ func (c *Client) RemoveDiscoverListing(ctx context.Context, account nostr.PubKey
 	if !ok {
 		return nostr.Event{}, ErrNoAccount
 	}
-	if announcementID == (nostr.ID{}) {
-		return nostr.Event{}, fmt.Errorf("%w: missing announcement id", ErrDiscoverListing)
+	ids := make([]nostr.ID, 0, len(announcementIDs))
+	seen := make(map[nostr.ID]bool, len(announcementIDs))
+	for _, id := range announcementIDs {
+		if id == (nostr.ID{}) {
+			return nostr.Event{}, fmt.Errorf("%w: missing announcement id", ErrDiscoverListing)
+		}
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return nostr.Event{}, fmt.Errorf("%w: no announcement ids", ErrDiscoverListing)
 	}
 	if at == 0 {
 		at = c.Now()
@@ -76,14 +95,16 @@ func (c *Client) RemoveDiscoverListing(ctx context.Context, account nostr.PubKey
 	if at < 0 {
 		return nostr.Event{}, fmt.Errorf("%w: negative timestamp", ErrDiscoverListing)
 	}
+	tags := make(nostr.Tags, 0, len(ids)+1)
+	for _, id := range ids {
+		tags = append(tags, nostr.Tag{"e", id.Hex()})
+	}
+	tags = append(tags, nostr.Tag{"k", fmt.Sprint(int(discover.KindCommunityAnnouncement))})
 	ev := nostr.Event{
 		Kind:      nostr.KindDeletion,
 		PubKey:    account,
 		CreatedAt: nostr.Timestamp(int64(at) / 1000),
-		Tags: nostr.Tags{
-			{"e", announcementID.Hex()},
-			{"k", fmt.Sprint(int(discover.KindCommunityAnnouncement))},
-		},
+		Tags:      tags,
 	}
 	if err := signer.SignEvent(ctx, &ev); err != nil {
 		return nostr.Event{}, err
@@ -92,6 +113,45 @@ func (c *Client) RemoveDiscoverListing(ctx context.Context, account nostr.PubKey
 		return nostr.Event{}, err
 	}
 	return ev, nil
+}
+
+// RemoveDiscoverListingsForLinks un-lists the account's own announcements that
+// carry any of linkSigners. It reads the account's announcements from the
+// configured relays first; a link that was never listed is a no-op. Callers
+// use it when a link is revoked so the directory does not keep showing it.
+func (c *Client) RemoveDiscoverListingsForLinks(ctx context.Context, account nostr.PubKey, linkSigners []nostr.PubKey, at wire.Millis) (int, error) {
+	if len(linkSigners) == 0 {
+		return 0, nil
+	}
+	if c.cfg.Pool == nil {
+		return 0, ErrNoPool
+	}
+	if len(c.cfg.Relays) == 0 {
+		return 0, errors.New("client: no relays to read discover listings from")
+	}
+	wanted := make(map[nostr.PubKey]bool, len(linkSigners))
+	for _, signer := range linkSigners {
+		wanted[signer] = true
+	}
+	filter := nostr.Filter{
+		Kinds:   []nostr.Kind{discover.KindCommunityAnnouncement},
+		Authors: []nostr.PubKey{account},
+	}
+	var ids []nostr.ID
+	for _, ev := range dedupeEvents(c.drainEvents(ctx, filter)) {
+		ann, ok := discover.AnnouncementFromEvent(ev)
+		if !ok || !wanted[ann.LinkSigner] {
+			continue
+		}
+		ids = append(ids, ev.ID)
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	if _, err := c.RemoveDiscoverListings(ctx, account, ids, at); err != nil {
+		return 0, err
+	}
+	return len(ids), nil
 }
 
 // publishDiscoverEvent sends one directory event to every configured relay and

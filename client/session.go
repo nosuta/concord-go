@@ -47,6 +47,14 @@ type Session struct {
 	mu       sync.Mutex
 	channels map[[32]byte]community.Channel
 	names    map[[32]byte]string
+	// keyWarnings records private Channels whose current key may still be held
+	// by members who lost VIEW_CHANNEL, so the UI can suggest a rotation. It is
+	// session-local: only the session that performed the change records one.
+	keyWarnings map[[32]byte]*keyWarning
+	// autoBackfill queues the members a local permission change newly
+	// entitled, per Channel, so the publishing session can deliver their keys
+	// once it holds no lock (CORD-03 §5's backstop).
+	autoBackfill map[[32]byte]map[nostr.PubKey]bool
 	// order is the community's fractional rail-order key from the account's
 	// Community List (CORD-02 §8); empty when none is stored. orderAt is the
 	// millisecond timestamp of that edit, for last-writer-wins across devices.
@@ -174,6 +182,8 @@ func newSession(c *Client, account nostr.PubKey, access community.Access, relays
 		state:            state,
 		channels:         map[[32]byte]community.Channel{},
 		names:            map[[32]byte]string{},
+		keyWarnings:      map[[32]byte]*keyWarning{},
+		autoBackfill:     map[[32]byte]map[nostr.PubKey]bool{},
 		editions:         map[[32]byte]map[uint64][]nostr.Event{},
 		seen:             map[nostr.ID]struct{}{},
 		folded:           map[nostr.ID]struct{}{},
@@ -852,8 +862,28 @@ func (s *Session) scopes() ([]planeScope, error) {
 // persists the wrap. Control editions are buffered and applied in version
 // order so relays that deliver newest-first still converge.
 func (s *Session) ApplyOpened(ctx context.Context, plane community.Plane, channelID [32]byte, opened stream.Opened) error {
+	return s.applyOpened(ctx, plane, channelID, opened, true)
+}
+
+// applyOpened is ApplyOpened with a live flag. Folding stored history must not
+// trigger key backfills: they answer changes that just happened, not every
+// grant in the community's past. Loss warnings still come from both paths.
+func (s *Session) applyOpened(ctx context.Context, plane community.Plane, channelID [32]byte, opened stream.Opened, live bool) error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	// Joining is the other moment a member may need keys nobody delivered yet.
+	// Decide under the lock, deliver after releasing it: a delivery is a relay
+	// round-trip and must not run under s.mu.
+	var joinChannels [][32]byte
+	controlChanged := false
+	defer func() {
+		s.mu.Unlock()
+		if len(joinChannels) > 0 {
+			s.backfillMemberChannels(ctx, joinChannels, opened.Rumor.PubKey, s.client.Now())
+		}
+		if live && controlChanged {
+			s.drainAutoBackfill(ctx, s.client.Now())
+		}
+	}()
 	if s.closed {
 		return ErrClosed
 	}
@@ -885,11 +915,13 @@ func (s *Session) ApplyOpened(ctx context.Context, plane community.Plane, channe
 	}
 	switch plane {
 	case community.PlaneControl:
-		if err := s.applyEditionLocked(ctx, opened.Rumor); err != nil {
+		controlChanged = true
+		if err := s.applyEditionLocked(ctx, opened.Rumor, live); err != nil {
 			s.emitError("edition", err)
 		}
 	case community.PlaneGuestbook:
 		s.applyGuestbookLocked(opened.Rumor)
+		joinChannels = s.joinBackfillChannelsLocked(opened.Rumor)
 	case community.PlaneChat:
 		s.applyChatFromWrapLocked(channelID, opened.Rumor, opened.Wrap.PubKey)
 	}
@@ -910,7 +942,7 @@ func expired(rumor nostr.Event, now time.Time) bool {
 // applyEditionLocked buffers a control edition and drains whatever prefix is
 // now contiguous, then emits an EditionEvent per accepted edition. It returns
 // the first apply failure so a self-authored write can report it.
-func (s *Session) applyEditionLocked(ctx context.Context, rumor nostr.Event) error {
+func (s *Session) applyEditionLocked(ctx context.Context, rumor nostr.Event, live bool) error {
 	e, _, err := community.VerifyEdition(rumor)
 	if err != nil {
 		return err
@@ -940,6 +972,7 @@ func (s *Session) applyEditionLocked(ctx context.Context, rumor nostr.Event) err
 		}
 		var retained []nostr.Event
 		for _, candidate := range pending {
+			before := s.editionViewsLocked(candidate)
 			if err := s.state.ApplyEdition(candidate); err != nil {
 				// Retain the edition: its dependency (a Grant or Role that is
 				// itself a compacted head, CORD-06 §3) may only seed later, and
@@ -951,6 +984,10 @@ func (s *Session) applyEditionLocked(ctx context.Context, rumor nostr.Event) err
 				}
 				retained = append(retained, candidate)
 				break
+			}
+			s.noteLostViewsLocked(before)
+			if live {
+				s.noteGainedViewsLocked(before, candidate.PubKey)
 			}
 			// A v2 Private Channel carries sealed metadata (CORD-03 §2).
 			// If this account holds that Channel's key, open the seal now;
@@ -1058,10 +1095,14 @@ func (s *Session) observeAuthorLocked(pk nostr.PubKey, at wire.Millis, notify bo
 }
 
 func (s *Session) applyGuestbookLocked(rumor nostr.Event) {
+	// A Kick or Leave removes a member who may still hold a private channel
+	// key; snapshot before the membership changes so a rotation can be warned.
+	before := s.guestbookViewsLocked(rumor)
 	if err := s.state.Guest.Apply(rumor); err != nil {
 		s.emitError("guestbook", err)
 		return
 	}
+	s.noteLostViewsLocked(before)
 	// A CORD-06 Guestbook snapshot is published at the new epoch's guestbook
 	// address; its timestamp is the refounding time (what Armada labels
 	// "KEY ROTATED"). Record it so a timeline can mark the rotation boundary.
@@ -2020,11 +2061,14 @@ func (s *Session) publishControl(ctx context.Context, rumor nostr.Event, bestEff
 		return nostr.Event{}, err
 	}
 	s.mu.Lock()
-	applyErr := s.applyEditionLocked(ctx, rumor)
+	applyErr := s.applyEditionLocked(ctx, rumor, true)
 	s.mu.Unlock()
 	if applyErr != nil {
 		return wrap, applyErr
 	}
+	// A local grant may have entitled members with no delivery yet; the author
+	// is the one session that should send it (CORD-03 §5).
+	s.drainAutoBackfill(ctx, s.client.Now())
 	return wrap, nil
 }
 
@@ -2514,7 +2558,7 @@ func (s *Session) seedPendingEditions(ctx context.Context) {
 			if seen%yieldEvery == 0 {
 				yieldToRuntime()
 			}
-			if s.drainEntityLocked(eid, refounded) {
+			if s.drainEntityLocked(eid, refounded, false) {
 				progress = true
 			}
 		}
@@ -2536,7 +2580,7 @@ func (s *Session) seedPendingEditions(ctx context.Context) {
 // buffered editions is now resolvable, seeding a first-seen version > 1 head
 // directly as a compacted head. It reports whether it made progress. Callers
 // hold s.mu.
-func (s *Session) drainEntityLocked(eid [32]byte, refounded bool) bool {
+func (s *Session) drainEntityLocked(eid [32]byte, refounded, live bool) bool {
 	buf := s.editions[eid]
 	if len(buf) == 0 {
 		delete(s.editions, eid)
@@ -2552,7 +2596,7 @@ func (s *Session) drainEntityLocked(eid [32]byte, refounded bool) bool {
 		if pending, ok := buf[next]; ok {
 			var retained []nostr.Event
 			for _, rumor := range pending {
-				if err := s.applyPendingLocked(rumor, refounded); err != nil {
+				if err := s.applyPendingLocked(rumor, refounded, live); err != nil {
 					// Keep it buffered: a Role/Grant dependency may seed on a
 					// later pass. Stop draining this entity.
 					retained = append(retained, rumor)
@@ -2602,12 +2646,27 @@ func (s *Session) drainEntityLocked(eid [32]byte, refounded bool) bool {
 // applyPendingLocked folds one buffered edition, falling back to compacted
 // authorization only for a refounded community whose citation the compaction
 // trimmed. Callers hold s.mu.
-func (s *Session) applyPendingLocked(rumor nostr.Event, refounded bool) error {
+func (s *Session) applyPendingLocked(rumor nostr.Event, refounded, live bool) error {
+	// Snapshot the views this edition may change before it lands, then warn
+	// for any member who lost VIEW_CHANNEL: a permission edit cannot take back
+	// a key already delivered (CORD-03 §2).
+	before := s.editionViewsLocked(rumor)
 	err := s.state.ApplyEdition(rumor)
-	if err == nil || !refounded {
+	if err == nil {
+		s.noteLostViewsLocked(before)
+		if live {
+			s.noteGainedViewsLocked(before, rumor.PubKey)
+		}
+		return nil
+	}
+	if !refounded {
 		return err
 	}
 	if cerr := s.state.ApplyEditionCompacted(rumor); cerr == nil {
+		s.noteLostViewsLocked(before)
+		if live {
+			s.noteGainedViewsLocked(before, rumor.PubKey)
+		}
 		return nil
 	}
 	return err
@@ -2691,7 +2750,7 @@ func (s *Session) foldStored(ctx context.Context, sc planeScope) error {
 			s.markFolded(wrap.ID)
 			continue
 		}
-		if err := s.ApplyOpened(ctx, sc.plane, channel, opened); err != nil {
+		if err := s.applyOpened(ctx, sc.plane, channel, opened, false); err != nil {
 			return err
 		}
 	}
@@ -4043,8 +4102,25 @@ func (s *Session) applyAccessDeliveryOpened(ctx context.Context, channelID [32]b
 // Callers should stagger invocations; this method does the check-and-send
 // part, with no long-running timer inside the engine.
 func (s *Session) BackfillChannelAccess(ctx context.Context, channelID [32]byte, at wire.Millis) (int, error) {
+	return s.backfillChannelAccess(ctx, channelID, nil, at)
+}
+
+// backfillChannelAccess is BackfillChannelAccess with an optional recipient
+// filter. only == nil means every entitled member; a non-nil slice restricts
+// the sweep to those members, which is how a fresh grant or join delivers just
+// the keys that became due.
+func (s *Session) backfillChannelAccess(ctx context.Context, channelID [32]byte, only []nostr.PubKey, at wire.Millis) (int, error) {
 	if s.client.cfg.Store == nil {
 		return 0, ErrNoStore
+	}
+	wanted := map[nostr.PubKey]bool{}
+	if only != nil {
+		if len(only) == 0 {
+			return 0, nil
+		}
+		for _, member := range only {
+			wanted[member] = true
+		}
 	}
 	s.mu.Lock()
 	ch, ok := s.channels[channelID]
@@ -4058,6 +4134,9 @@ func (s *Session) BackfillChannelAccess(ctx context.Context, channelID [32]byte,
 	seen := map[nostr.PubKey]bool{}
 	for _, member := range s.state.Guest.Memberlist() {
 		if member == s.account || seen[member] {
+			continue
+		}
+		if only != nil && !wanted[member] {
 			continue
 		}
 		if member == s.access.Identity.Owner || s.state.WouldViewPrivate(member, channelID) {

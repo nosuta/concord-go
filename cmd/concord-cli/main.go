@@ -5,6 +5,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -989,6 +990,8 @@ func (e *env) invite(ctx context.Context, args []string) int {
 	list := fs.Bool("list", false, "list the links this account minted")
 	refresh := fs.String("refresh", "", "refresh the link with this signer pubkey (hex)")
 	revoke := fs.String("revoke", "", "revoke the link with this signer pubkey (hex)")
+	forget := fs.String("forget", "", "remove this signer from the Registry when its secret is lost (orphan)")
+	rotate := fs.Bool("rotate", true, "on revoke, rotate the keys of private channels the link vended (--rotate=false to keep them)")
 	var channels stringList
 	fs.Var(&channels, "channel", "private channel id (hex) whose key the link vends; repeatable; none = public channels only")
 	if err := fs.Parse(args); err != nil {
@@ -1004,7 +1007,9 @@ func (e *env) invite(ctx context.Context, args []string) int {
 	case *refresh != "":
 		return e.refreshInvite(ctx, session, *refresh)
 	case *revoke != "":
-		return e.revokeInvite(ctx, session, *revoke)
+		return e.revokeInvite(ctx, session, *revoke, *rotate)
+	case *forget != "":
+		return e.forgetInvite(ctx, session, *forget)
 	}
 	selected := make([][32]byte, 0, len(channels))
 	for _, raw := range channels {
@@ -1048,6 +1053,16 @@ func (e *env) listInvites(ctx context.Context, session *client.Session) int {
 	}
 	now := int64(e.client.Now())
 	epoch := session.Access().RootEpoch
+	names := map[[32]byte]string{}
+	for _, ch := range session.ActiveChannels() {
+		names[ch.ChannelID] = ch.Name
+	}
+	joined := map[string]client.InviteJoinCount{}
+	for _, count := range session.InviteJoinCounts() {
+		if count.Creator == e.me {
+			joined[count.Label] = count
+		}
+	}
 	var rows []invite.InviteEntry
 	for _, entry := range list.Entries {
 		if entry.CommunityID != session.CommunityID() {
@@ -1071,10 +1086,42 @@ func (e *env) listInvites(ctx context.Context, session *client.Session) int {
 		if label == "" {
 			label = "-"
 		}
-		fmt.Fprintf(e.stdout, "%s %s epoch=%d created=%d channels=%d state=%s\n",
-			entry.SignerSK.Public().Hex(), label, entry.Epoch, entry.CreatedAt, len(entry.Channels()), state)
+		count := joined[entry.Label]
+		fmt.Fprintf(e.stdout, "%s %s epoch=%d created=%d channels=%s joined=%d/%d state=%s\n",
+			entry.SignerSK.Public().Hex(), label, entry.Epoch, entry.CreatedAt,
+			formatChannelNames(entry.Channels(), names), count.Members, count.Total, state)
+	}
+	// A Registry entry with no local list entry is an orphan: its secret is
+	// gone, so it can only be forgotten. Print it so --forget has a target.
+	local := make(map[nostr.PubKey]bool, len(rows))
+	for _, entry := range rows {
+		local[entry.SignerSK.Public()] = true
+	}
+	for _, link := range session.InviteLinksByCreator() {
+		if link.Creator != e.me || local[link.Signer] {
+			continue
+		}
+		fmt.Fprintf(e.stdout, "%s - epoch=- created=0 channels=- joined=0/0 state=orphan\n", link.Signer.Hex())
 	}
 	return 0
+}
+
+// formatChannelNames renders a link's private-channel selection by the names
+// this community currently folds. A channel the community no longer has, or
+// one not yet named, falls back to the id prefix.
+func formatChannelNames(ids [][32]byte, names map[[32]byte]string) string {
+	if len(ids) == 0 {
+		return "-"
+	}
+	parts := make([]string, 0, len(ids))
+	for _, id := range ids {
+		name := names[id]
+		if name == "" {
+			name = hex.EncodeToString(id[:])[:8]
+		}
+		parts = append(parts, name)
+	}
+	return strings.Join(parts, ",")
 }
 
 // refreshInvite re-seals a minted link at the current epoch. The URL does not
@@ -1095,8 +1142,9 @@ func (e *env) refreshInvite(ctx context.Context, session *client.Session, signer
 }
 
 // revokeInvite tombstones a minted link, resolving its signer secret from the
-// persisted Invite List.
-func (e *env) revokeInvite(ctx context.Context, session *client.Session, signerHex string) int {
+// persisted Invite List, and by default rotates the private channel keys the
+// link vended so copies already extracted stop decrypting new messages.
+func (e *env) revokeInvite(ctx context.Context, session *client.Session, signerHex string, rotate bool) int {
 	signer, err := nostr.PubKeyFromHex(strings.TrimSpace(signerHex))
 	if err != nil {
 		return e.fail("invite", err)
@@ -1109,13 +1157,62 @@ func (e *env) revokeInvite(ctx context.Context, session *client.Session, signerH
 		if entry.SignerSK.Public() != signer || entry.CommunityID != session.CommunityID() {
 			continue
 		}
-		if err := session.RevokeInvite(ctx, entry.SignerSK, e.client.Now()); err != nil {
+		result, err := session.RevokeInvite(ctx, entry.SignerSK, client.RevokeOptions{
+			RotateChannels: rotate,
+		}, e.client.Now())
+		if err != nil {
 			return e.fail("invite", err)
 		}
 		fmt.Fprintf(e.stdout, "revoked: %s\n", signer.Hex())
+		if result.DiscoverUnlisted > 0 {
+			fmt.Fprintf(e.stdout, "unlisted: %d\n", result.DiscoverUnlisted)
+		}
+		ids := make([][32]byte, 0, len(result.Rotated)+len(result.Skipped))
+		for id := range result.Rotated {
+			ids = append(ids, id)
+		}
+		for id := range result.Skipped {
+			ids = append(ids, id)
+		}
+		sort.Slice(ids, func(i, j int) bool {
+			return bytes.Compare(ids[i][:], ids[j][:]) < 0
+		})
+		for _, id := range ids {
+			if epoch, ok := result.Rotated[id]; ok {
+				fmt.Fprintf(e.stdout, "rotated: %x epoch=%d\n", id, epoch)
+				continue
+			}
+			fmt.Fprintf(e.stderr, "not rotated: %x: %v\n", id, result.Skipped[id])
+		}
+		for _, signer := range result.Refreshed {
+			fmt.Fprintf(e.stdout, "refreshed: %s\n", signer.Hex())
+		}
+		failed := make([]nostr.PubKey, 0, len(result.RefreshFailed))
+		for signer := range result.RefreshFailed {
+			failed = append(failed, signer)
+		}
+		sort.Slice(failed, func(i, j int) bool { return failed[i].Hex() < failed[j].Hex() })
+		for _, signer := range failed {
+			fmt.Fprintf(e.stderr, "refresh failed: %s: %v\n", signer.Hex(), result.RefreshFailed[signer])
+		}
 		return 0
 	}
 	return e.fail("invite", errors.New("no link with that signer in this account's invite list"))
+}
+
+// forgetInvite removes an orphaned signer from this account's Registry when the
+// link's secret is gone. The bundle itself cannot be revoked; forgetting stops
+// the stale entry from keeping the Community Public.
+func (e *env) forgetInvite(ctx context.Context, session *client.Session, signerHex string) int {
+	signer, err := nostr.PubKeyFromHex(strings.TrimSpace(signerHex))
+	if err != nil {
+		return e.fail("invite", err)
+	}
+	if err := session.ForgetInviteLink(ctx, signer, e.client.Now()); err != nil {
+		return e.fail("invite", err)
+	}
+	fmt.Fprintf(e.stdout, "forgot: %s\n", signer.Hex())
+	return 0
 }
 
 func (e *env) join(ctx context.Context, args []string) int {
@@ -1485,7 +1582,24 @@ func (e *env) roleUpdate(ctx context.Context, args []string) int {
 	if err := session.UpdateRole(ctx, role, e.client.Now()); err != nil {
 		return e.fail("role-update", err)
 	}
+	e.reportKeyWarnings(session)
 	return 0
+}
+
+// reportKeyWarnings prints the rotation suggestions a permission change left
+// behind: a key already handed out is not recalled by the change itself, only
+// by rotating the channel key (CORD-03 §2). Bookkeeping only, so it never
+// changes the command's exit status.
+func (e *env) reportKeyWarnings(session *client.Session) {
+	for _, warn := range session.KeyRotationSuggestions() {
+		name := warn.Name
+		if name == "" {
+			name = hex.EncodeToString(warn.Channel[:])
+		}
+		fmt.Fprintf(e.stderr,
+			"warning: %s: %d member(s) lost access but may still hold the key; run channel-rekey --channel %x\n",
+			name, len(warn.Members), warn.Channel)
+	}
 }
 
 // roles lists the folded Role definitions.
@@ -1549,6 +1663,7 @@ func (e *env) grant(ctx context.Context, args []string) int {
 	if err := session.Grant(ctx, member, roleIDs, wrap, e.client.Now()); err != nil {
 		return e.fail("grant", err)
 	}
+	e.reportKeyWarnings(session)
 	return 0
 }
 
@@ -1578,6 +1693,7 @@ func (e *env) ban(ctx context.Context, args []string) int {
 	if err := session.SetBanlist(ctx, members, e.client.Now()); err != nil {
 		return e.fail("ban", err)
 	}
+	e.reportKeyWarnings(session)
 	return 0
 }
 
@@ -1602,6 +1718,7 @@ func (e *env) kick(ctx context.Context, args []string) int {
 	if err := session.Kick(ctx, member, e.client.Now()); err != nil {
 		return e.fail("kick", err)
 	}
+	e.reportKeyWarnings(session)
 	return 0
 }
 

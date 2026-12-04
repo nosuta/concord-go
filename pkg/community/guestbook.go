@@ -163,7 +163,8 @@ type memberState struct {
 	snapshotBy nostr.PubKey // honored only from the refounder of that epoch
 	// inviteCreator and inviteLabel echo the ["invite", creator, label] tag on
 	// a self-signed Join (CORD-05 §1). A zero creator means the Join carried no
-	// attribution, and a Leave or Kick clears it with the rest of the state.
+	// attribution. A Leave or Kick keeps the last attribution so cumulative
+	// per-link counts survive departure; a rejoin replaces it.
 	inviteCreator nostr.PubKey
 	inviteLabel   string
 }
@@ -267,6 +268,10 @@ func (g *GuestbookFold) applyJoinLeave(rumor nostr.Event, t wire.Millis) error {
 	st := memberState{present: content == "join", time: t}
 	if st.present {
 		st.inviteCreator, st.inviteLabel = joinAttribution(rumor.Tags)
+	} else if cur, ok := g.states[rumor.PubKey]; ok {
+		// A Leave says nothing about how the member got in; keep the last
+		// attribution so the cumulative count is not erased by departure.
+		st.inviteCreator, st.inviteLabel = cur.state.inviteCreator, cur.state.inviteLabel
 	}
 	g.merge(rumor.PubKey, st, t, rumor.ID)
 	return nil
@@ -317,7 +322,11 @@ func (g *GuestbookFold) applyKick(rumor nostr.Event, t wire.Millis) error {
 	if !g.roster.CanAct(rumor.PubKey, target, PermKick) {
 		return ErrUnauthorized
 	}
-	g.merge(target, memberState{present: false, time: t, kicked: true}, t, rumor.ID)
+	st := memberState{present: false, time: t, kicked: true}
+	if cur, ok := g.states[target]; ok {
+		st.inviteCreator, st.inviteLabel = cur.state.inviteCreator, cur.state.inviteLabel
+	}
+	g.merge(target, st, t, rumor.ID)
 	return nil
 }
 
@@ -444,6 +453,24 @@ func (g *GuestbookFold) InviteAttributions() map[nostr.PubKey]InviteAttribution 
 			continue
 		}
 		if _, banned := g.banned[pk]; banned {
+			continue
+		}
+		out[pk] = InviteAttribution{
+			Creator: entry.state.inviteCreator,
+			Label:   entry.state.inviteLabel,
+		}
+	}
+	return out
+}
+
+// InviteAttributionsEver returns the invite attribution of every member whose
+// latest self-signed Join carried one, including members who have since left
+// or been kicked. A rejoin replaces the attribution, so this counts members,
+// not join events, and is advisory only: the tag is self-reported.
+func (g *GuestbookFold) InviteAttributionsEver() map[nostr.PubKey]InviteAttribution {
+	out := make(map[nostr.PubKey]InviteAttribution)
+	for pk, entry := range g.states {
+		if entry.state.inviteCreator == (nostr.PubKey{}) {
 			continue
 		}
 		out[pk] = InviteAttribution{

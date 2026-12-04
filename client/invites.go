@@ -174,29 +174,159 @@ func (s *Session) SendDirectInvite(ctx context.Context, recipient nostr.PubKey, 
 	return nil
 }
 
+// RevokeOptions tunes a link revocation (CORD-05 §4).
+type RevokeOptions struct {
+	// RotateChannels rotates the key of every private channel the link vended
+	// when it was minted. A tombstone only stops new joins: a bearer link
+	// decrypts for whoever holds it, so the keys it handed out stay valid until
+	// the channel key itself rotates. Rotation is best effort and needs
+	// MANAGE_CHANNELS plus the current key; a channel that cannot be rotated is
+	// reported in RevokeResult.Skipped and never blocks the revocation.
+	RotateChannels bool
+}
+
+// RevokeResult reports what a revocation did beyond tombstoning the link.
+type RevokeResult struct {
+	// Rotated maps every private channel whose key rotated to its new epoch.
+	Rotated map[[32]byte]uint64
+	// Skipped maps every private channel the link vended that could not be
+	// rotated to the reason. The link is revoked regardless, so a caller should
+	// surface these as warnings and may retry RotateChannelKey by hand.
+	Skipped map[[32]byte]error
+	// Refreshed lists this account's other live links that were re-sealed
+	// because they vend a rotated channel; without it they would keep handing
+	// out the retired key.
+	Refreshed []nostr.PubKey
+	// RefreshFailed maps a live link that could not be re-sealed to the reason.
+	// Its URL still works for joining, but its private channel keys are stale
+	// until a Refresh succeeds.
+	RefreshFailed map[nostr.PubKey]error
+	// DiscoverUnlisted counts the account's Discover announcements deleted
+	// because they carried the revoked link.
+	DiscoverUnlisted int
+}
+
 // RevokeInvite publishes the tombstone for a link and drops it from the
-// creator's Registry (CORD-05 §2, §5).
-func (s *Session) RevokeInvite(ctx context.Context, linkSigner nostr.SecretKey, at wire.Millis) error {
+// creator's Registry (CORD-05 §2, §5). With RotateChannels it then rotates the
+// keys of the private channels the link vended, so copied-out keys stop
+// opening new messages, and re-seals the account's other live links that vend
+// those channels so they keep handing out the current key.
+func (s *Session) RevokeInvite(ctx context.Context, linkSigner nostr.SecretKey, opts RevokeOptions, at wire.Millis) (*RevokeResult, error) {
 	ts, err := timestamp(at)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	event, err := invite.RevocationEvent(linkSigner, ts)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	// Capture the vended selection before retireInvite drops the entry. A read
+	// failure only costs the optional rotation; retireInvite reports it.
+	var vended [][32]byte
+	if opts.RotateChannels {
+		if list, err := s.client.LoadInviteList(ctx, s.account); err == nil {
+			if entry, ok := inviteEntryBySigner(list, linkSigner.Public()); ok &&
+				entry.CommunityID == s.communityID {
+				vended = entry.Channels()
+			}
+		}
 	}
 	if err := s.client.publishEvent(ctx, s.relays, event); err != nil {
-		return err
+		return nil, err
 	}
 	if err := s.updateRegistry(ctx, linkSigner.Public(), false, ts); err != nil {
-		return err
+		return nil, err
 	}
 	// The tombstone already landed, so bookkeeping is best effort: a store
 	// failure must not make the caller retry a revocation that took effect.
 	if err := s.retireInvite(ctx, linkSigner.Public()); err != nil {
 		s.emitError("invite-list", err)
 	}
-	return nil
+	result := &RevokeResult{}
+	// A public Discover listing for the dead link is stale; remove it rather
+	// than leave a directory entry that only resolves to a revocation. The read
+	// is a relay round-trip, so a failure is reported and never fatal.
+	if s.client.cfg.Pool != nil && len(s.client.cfg.Relays) > 0 {
+		removed, err := s.client.RemoveDiscoverListingsForLinks(ctx, s.account,
+			[]nostr.PubKey{linkSigner.Public()}, at)
+		if err != nil {
+			s.emitError("discover-unlist", err)
+		} else {
+			result.DiscoverUnlisted = removed
+		}
+	}
+	for _, channelID := range vended {
+		epoch, err := s.RotateChannelKey(ctx, channelID, at)
+		if err != nil {
+			if result.Skipped == nil {
+				result.Skipped = map[[32]byte]error{}
+			}
+			result.Skipped[channelID] = err
+			continue
+		}
+		if result.Rotated == nil {
+			result.Rotated = map[[32]byte]uint64{}
+		}
+		result.Rotated[channelID] = epoch
+	}
+	if len(result.Rotated) > 0 {
+		s.refreshLinksAfterRotate(ctx, result.Rotated, at, result)
+	}
+	return result, nil
+}
+
+// refreshLinksAfterRotate re-seals this account's other live links that vend a
+// rotated channel. Their bundles would otherwise keep distributing the retired
+// key, leaving new joiners unable to read the channel. Failures are reported,
+// never fatal: the revocation and the rotation already landed.
+func (s *Session) refreshLinksAfterRotate(ctx context.Context, rotated map[[32]byte]uint64, at wire.Millis, result *RevokeResult) {
+	list, err := s.client.LoadInviteList(ctx, s.account)
+	if err != nil {
+		// The list read already failed for the retire step, which reported it.
+		return
+	}
+	now := int64(at)
+	if now == 0 {
+		now = int64(s.client.Now())
+	}
+	for _, entry := range list.Live(now) {
+		if entry.CommunityID != s.communityID {
+			continue
+		}
+		vends := false
+		for _, id := range entry.Channels() {
+			if _, ok := rotated[id]; ok {
+				vends = true
+				break
+			}
+		}
+		if !vends {
+			continue
+		}
+		signer := entry.SignerSK.Public()
+		if _, err := s.RefreshInvite(ctx, signer, at); err != nil {
+			if result.RefreshFailed == nil {
+				result.RefreshFailed = map[nostr.PubKey]error{}
+			}
+			result.RefreshFailed[signer] = err
+			continue
+		}
+		result.Refreshed = append(result.Refreshed, signer)
+	}
+}
+
+// ForgetInviteLink removes a link signer from this account's Registry without
+// a tombstone. Use it for a link whose signer secret is no longer in the local
+// Invite List (a lost list, or a mint from another install): the token is gone,
+// so the bundle cannot be refreshed or revoked, but the Community should stop
+// reading as Public because of it. The URL may still resolve; a rotation or a
+// severing Refounding is what retires its keys.
+func (s *Session) ForgetInviteLink(ctx context.Context, linkSigner nostr.PubKey, at wire.Millis) error {
+	ts, err := timestamp(at)
+	if err != nil {
+		return err
+	}
+	return s.updateRegistry(ctx, linkSigner, false, ts)
 }
 
 // RefreshInvite re-seals a minted link's bundle at its existing coordinate

@@ -56,6 +56,29 @@ func publishAnnouncement(t *testing.T, c *Client, sk nostr.SecretKey, link strin
 	return ev
 }
 
+// TestRevokeInviteUnlistsDiscover checks that revoking a link removes the
+// account's public Discover announcement for it: a directory entry that only
+// resolves to a tombstone is stale.
+func TestRevokeInviteUnlistsDiscover(t *testing.T) {
+	ctx := context.Background()
+	_, c, sk, session, inv, link := discoverFixture(t)
+	publishAnnouncement(t, c, sk, link, 1_700_000_100)
+	if got, err := c.DiscoverInvites(ctx, DiscoverOptions{}); err != nil || len(got) != 1 {
+		t.Fatalf("pre-revoke discover = %+v, %v", got, err)
+	}
+
+	result, err := session.RevokeInvite(ctx, inv.LinkSigner, RevokeOptions{}, 1_700_000_200_000)
+	if err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	if result.DiscoverUnlisted != 1 {
+		t.Fatalf("discover unlisted = %d, want 1", result.DiscoverUnlisted)
+	}
+	if got, err := c.DiscoverInvites(ctx, DiscoverOptions{}); err != nil || len(got) != 0 {
+		t.Fatalf("post-revoke discover = %+v, %v", got, err)
+	}
+}
+
 func TestDiscoverInvitesResolvesBundle(t *testing.T) {
 	ctx := context.Background()
 	_, c, sk, session, _, link := discoverFixture(t)
@@ -132,7 +155,7 @@ func TestDiscoverInvitesDropsRevoked(t *testing.T) {
 	if err != nil || len(listed) != 1 {
 		t.Fatalf("pre-revoke discover = %+v, %v", listed, err)
 	}
-	if err := session.RevokeInvite(ctx, minted.LinkSigner, 1_700_000_300_000); err != nil {
+	if _, err := session.RevokeInvite(ctx, minted.LinkSigner, RevokeOptions{}, 1_700_000_300_000); err != nil {
 		t.Fatalf("revoke: %v", err)
 	}
 

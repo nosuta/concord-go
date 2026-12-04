@@ -11,6 +11,7 @@ import (
 	"github.com/nosuta/concord-go/pkg/community"
 	"github.com/nosuta/concord-go/pkg/invite"
 	"github.com/nosuta/concord-go/pkg/store"
+	"github.com/nosuta/concord-go/pkg/wire"
 	"github.com/nosuta/nostr"
 )
 
@@ -49,11 +50,104 @@ func TestCreateInviteIsPublicAndRevocable(t *testing.T) {
 		t.Fatalf("community should read as public after creating a link")
 	}
 
-	if err := session.RevokeInvite(context.Background(), inv.LinkSigner, 1_700_000_001_000); err != nil {
+	if _, err := session.RevokeInvite(context.Background(), inv.LinkSigner, RevokeOptions{}, 1_700_000_001_000); err != nil {
 		t.Fatalf("revoke: %v", err)
 	}
 	if session.IsPublic() {
 		t.Fatalf("community should read as private after revoking the only link")
+	}
+}
+
+// TestInviteListRecoversFromPublishedCopy covers a fresh device whose local
+// blob is missing: the NIP-44-to-self kind-13303 copy on the relays rebuilds
+// the link token and signer secret.
+func TestInviteListRecoversFromPublishedCopy(t *testing.T) {
+	ctx := context.Background()
+	pool := newFakePool()
+	mem1 := store.NewMemStore()
+	t.Cleanup(func() { _ = mem1.Close() })
+	relays := []string{"wss://relay.example"}
+	c1, err := New(Config{Pool: pool, Store: mem1, Relays: relays})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	owner, _ := c1.AddAccount(nostr.SecretKey{3})
+	session, err := c1.CreateCommunity(owner, CommunityOptions{Relays: relays})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	inv, err := session.CreateInvite(ctx, InviteOptions{Label: "lobby"}, 1_700_000_000_000)
+	if err != nil {
+		t.Fatalf("create invite: %v", err)
+	}
+
+	// The list is published sealed: the raw token must not appear on the wire.
+	pool.mu.Lock()
+	published := 0
+	for _, ev := range pool.stored {
+		if ev.Kind != invite.KindInviteList {
+			continue
+		}
+		published++
+		if bytes.Contains([]byte(ev.Content), inv.Token[:]) {
+			pool.mu.Unlock()
+			t.Fatal("published invite list leaks the token")
+		}
+	}
+	pool.mu.Unlock()
+	if published == 0 {
+		t.Fatal("SaveInviteList did not publish a kind-13303 copy")
+	}
+
+	// A new install with an empty store recovers the entry from the relays.
+	mem2 := store.NewMemStore()
+	t.Cleanup(func() { _ = mem2.Close() })
+	c2, err := New(Config{Pool: pool, Store: mem2, Relays: relays})
+	if err != nil {
+		t.Fatalf("new second client: %v", err)
+	}
+	if _, err := c2.AddAccount(nostr.SecretKey{3}); err != nil {
+		t.Fatalf("add account: %v", err)
+	}
+	recovered, err := c2.LoadInviteList(ctx, owner)
+	if err != nil {
+		t.Fatalf("recover list: %v", err)
+	}
+	if len(recovered.Entries) != 1 {
+		t.Fatalf("recovered entries = %d, want 1", len(recovered.Entries))
+	}
+	entry := recovered.Entries[0]
+	if entry.Token != inv.Token || entry.SignerSK != inv.LinkSigner || entry.Label != "lobby" {
+		t.Fatalf("recovered entry = %+v", entry)
+	}
+}
+
+// TestForgetInviteLinkClearsPublicState covers a lost local list: the Registry
+// still names the signer, so the only cleanup available is removing it from the
+// Registry. The local entry (when present) is untouched.
+func TestForgetInviteLinkClearsPublicState(t *testing.T) {
+	ctx := context.Background()
+	_, c, _, session, inv, _ := discoverFixture(t)
+	if !session.IsPublic() {
+		t.Fatal("a freshly minted link should read as Public")
+	}
+	if err := session.ForgetInviteLink(ctx, inv.LinkSigner.Public(), 1_700_000_001_000); err != nil {
+		t.Fatalf("forget: %v", err)
+	}
+	if session.IsPublic() {
+		t.Fatal("forgetting the only Registry signer must clear Public")
+	}
+	for _, link := range session.InviteLinksByCreator() {
+		if link.Signer == inv.LinkSigner.Public() {
+			t.Fatal("forgotten signer is still in the Registry")
+		}
+	}
+	list, err := c.LoadInviteList(ctx, session.Account())
+	if err != nil {
+		t.Fatalf("load list: %v", err)
+	}
+	if len(list.Entries) != 1 || list.Entries[0].Token != inv.Token {
+		t.Fatalf("forget must not drop the local entry: %+v", list.Entries)
 	}
 }
 
@@ -204,7 +298,7 @@ func TestRevokeInviteRetiresLinkEntry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create invite: %v", err)
 	}
-	if err := session.RevokeInvite(ctx, inv.LinkSigner, 1_700_000_001_000); err != nil {
+	if _, err := session.RevokeInvite(ctx, inv.LinkSigner, RevokeOptions{}, 1_700_000_001_000); err != nil {
 		t.Fatalf("revoke: %v", err)
 	}
 	list, err := c.LoadInviteList(ctx, owner)
@@ -220,6 +314,136 @@ func TestRevokeInviteRetiresLinkEntry(t *testing.T) {
 	}
 	if _, ok := list.Find(inv.Token); ok {
 		t.Fatalf("revoked token still reads as live")
+	}
+}
+
+// TestRevokeInviteRotatesVendedChannelKeys covers CORD-05 §4's follow-through:
+// a tombstone stops new joins, but a bearer link already exposed its channel
+// keys, so revoking it must also be able to rotate them.
+func TestRevokeInviteRotatesVendedChannelKeys(t *testing.T) {
+	ctx := context.Background()
+	c, session := newOwnerSession(t)
+	ch, err := session.CreateChannel(ctx, community.ChannelDefinition{
+		Name:    "secret",
+		Private: true,
+	}, 1_700_000_000_000)
+	if err != nil {
+		t.Fatalf("create private channel: %v", err)
+	}
+	mint := func(at wire.Millis) *Invite {
+		t.Helper()
+		inv, err := session.CreateInvite(ctx, InviteOptions{
+			Label:    "staff",
+			Channels: [][32]byte{ch.ID},
+		}, at)
+		if err != nil {
+			t.Fatalf("create invite: %v", err)
+		}
+		return inv
+	}
+	key := func() [32]byte {
+		t.Helper()
+		for _, held := range session.Channels() {
+			if held.ID == ch.ID && held.Key != nil {
+				return *held.Key
+			}
+		}
+		t.Fatal("channel key is not held")
+		return [32]byte{}
+	}
+
+	first := mint(1_700_000_001_000)
+	second := mint(1_700_000_001_500)
+	oldKey := key()
+	result, err := session.RevokeInvite(ctx, first.LinkSigner, RevokeOptions{
+		RotateChannels: true,
+	}, 1_700_000_002_000)
+	if err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	want := ch.Epoch + 1
+	if got := result.Rotated[ch.ID]; got != want {
+		t.Fatalf("rotated epoch = %d, want %d", got, want)
+	}
+	if len(result.Skipped) != 0 {
+		t.Fatalf("unexpected skipped channels: %v", result.Skipped)
+	}
+	if got := key(); got == oldKey {
+		t.Fatal("vended channel key did not rotate on revoke")
+	}
+
+	// The other live link vends the same channel, so it must be re-sealed with
+	// the new key instead of distributing the retired one.
+	if len(result.Refreshed) != 1 || result.Refreshed[0] != second.LinkSigner.Public() {
+		t.Fatalf("refreshed links = %v, want %s", result.Refreshed, second.LinkSigner.Public().Hex())
+	}
+	pool, ok := c.cfg.Pool.(*fakePool)
+	if !ok {
+		t.Fatalf("pool = %T, want *fakePool", c.cfg.Pool)
+	}
+	var latest nostr.Event
+	pool.mu.Lock()
+	for _, ev := range pool.stored {
+		if ev.Kind == invite.KindInviteBundle &&
+			ev.PubKey == second.LinkSigner.Public() &&
+			ev.CreatedAt >= latest.CreatedAt {
+			latest = ev
+		}
+	}
+	pool.mu.Unlock()
+	bundle, err := invite.OpenBundleEvent(latest, second.Token[:])
+	if err != nil {
+		t.Fatalf("open refreshed bundle: %v", err)
+	}
+	if len(bundle.Channels) != 1 || bundle.Channels[0].Key != key() {
+		t.Fatalf("refreshed bundle keys = %+v, want the rotated key", bundle.Channels)
+	}
+
+	// A revocation that does not ask for rotation must leave the key alone.
+	currentKey := key()
+	result, err = session.RevokeInvite(ctx, second.LinkSigner, RevokeOptions{}, 1_700_000_004_000)
+	if err != nil {
+		t.Fatalf("revoke without rotation: %v", err)
+	}
+	if len(result.Rotated)+len(result.Skipped) != 0 {
+		t.Fatalf("unexpected channel work: rotated=%v skipped=%v", result.Rotated, result.Skipped)
+	}
+	if got := key(); got != currentKey {
+		t.Fatal("revoke without rotation changed the channel key")
+	}
+}
+
+// TestRevokeInviteReportsUnrotatableChannels checks that a link is still
+// revoked when a vended channel can no longer be rotated, and that the reason
+// is reported instead of swallowed.
+func TestRevokeInviteReportsUnrotatableChannels(t *testing.T) {
+	ctx := context.Background()
+	_, session := newOwnerSession(t)
+	ch, err := session.CreateChannel(ctx, community.ChannelDefinition{
+		Name:    "secret",
+		Private: true,
+	}, 1_700_000_000_000)
+	if err != nil {
+		t.Fatalf("create private channel: %v", err)
+	}
+	inv, err := session.CreateInvite(ctx, InviteOptions{Channels: [][32]byte{ch.ID}}, 1_700_000_001_000)
+	if err != nil {
+		t.Fatalf("create invite: %v", err)
+	}
+	if err := session.DeleteChannel(ctx, ch.ID, 1_700_000_002_000); err != nil {
+		t.Fatalf("delete channel: %v", err)
+	}
+	result, err := session.RevokeInvite(ctx, inv.LinkSigner, RevokeOptions{
+		RotateChannels: true,
+	}, 1_700_000_003_000)
+	if err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	if len(result.Rotated) != 0 {
+		t.Fatalf("deleted channel rotated: %v", result.Rotated)
+	}
+	if !errors.Is(result.Skipped[ch.ID], ErrUnknownChannel) {
+		t.Fatalf("skip reason = %v, want ErrUnknownChannel", result.Skipped[ch.ID])
 	}
 }
 
@@ -565,7 +789,7 @@ func TestResolvedLinkRejectedAfterRevoke(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create invite: %v", err)
 	}
-	if err := session.RevokeInvite(context.Background(), inv.LinkSigner, 1_700_000_001_000); err != nil {
+	if _, err := session.RevokeInvite(context.Background(), inv.LinkSigner, RevokeOptions{}, 1_700_000_001_000); err != nil {
 		t.Fatalf("revoke: %v", err)
 	}
 	link := invite.Link("https://app.example", inv.LinkSigner.Public(), inv.Bundle.Relays, inv.Fragment)

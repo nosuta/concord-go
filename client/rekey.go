@@ -408,6 +408,17 @@ func (s *Session) retireLinksOnSever(ctx context.Context, newEpoch, version uint
 			s.emitError("sever-link", err)
 		}
 	}
+	// Retired links should not linger in Discover either. Best effort and
+	// only when this account could have published listings.
+	if len(revocations) > 0 && s.client.cfg.Pool != nil && len(s.client.cfg.Relays) > 0 {
+		signers := make([]nostr.PubKey, 0, len(revocations))
+		for _, ev := range revocations {
+			signers = append(signers, ev.PubKey)
+		}
+		if _, err := s.client.RemoveDiscoverListingsForLinks(ctx, s.account, signers, at); err != nil {
+			s.emitError("discover-unlist", err)
+		}
+	}
 	if err := s.client.SaveInviteList(ctx, s.account, updated); err != nil {
 		s.emitError("sever-list", err)
 		return

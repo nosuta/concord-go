@@ -192,6 +192,13 @@ type Client struct {
 	bgCancel context.CancelFunc
 	bgWG     sync.WaitGroup
 
+	// inviteListMu guards inviteListFetched, the last time this process tried
+	// to recover an account's Invite List from its published kind-13303 copy.
+	// The list is NIP-44 to self, so a fresh device with only the account key
+	// can rebuild what a lost local blob held.
+	inviteListMu      sync.Mutex
+	inviteListFetched map[nostr.PubKey]time.Time
+
 	// bunkerMu guards bunkers, the NIP-46 response transports registered by
 	// AddBunkerAccount/AddBunkerKeyer. Close cancels them all. It also guards
 	// signerRelays.
@@ -283,6 +290,7 @@ func New(cfg Config) (*Client, error) {
 		shortIndex:        map[string]map[nostr.PubKey]struct{}{},
 		shortOf:           map[nostr.PubKey]string{},
 		profileRefreshing: map[nostr.PubKey]struct{}{},
+		inviteListFetched: map[nostr.PubKey]time.Time{},
 		bunkers:           map[*bunkerTransport]struct{}{},
 		signerRelays:      map[nostr.PubKey][]string{},
 		dmRuns:            map[nostr.PubKey]context.CancelFunc{},
@@ -1278,10 +1286,22 @@ func (c *Client) inviteListConvKey(account nostr.PubKey) ([32]byte, bool, error)
 	return out, true, nil
 }
 
-// LoadInviteList reads the account's locally persisted Invite List. A missing
-// blob reads as an empty list, like a fresh client; a blob sealed with a key
-// this client does not hold is refused rather than misread.
+// LoadInviteList reads the account's Invite List. It first reads the local
+// blob, then (at most once per recovery window) merges the NIP-44-to-self copy
+// published on the account's relays. That is how a fresh device, or one whose
+// local blob was lost, rebuilds the link tokens and signer secrets. A missing
+// blob reads as an empty list; a blob sealed with a key this client does not
+// hold is refused rather than misread.
 func (c *Client) LoadInviteList(ctx context.Context, account nostr.PubKey) (invite.InviteList, error) {
+	list, err := c.loadInviteListLocal(ctx, account)
+	if err != nil {
+		return invite.InviteList{}, err
+	}
+	return c.recoverInviteList(ctx, account, list), nil
+}
+
+// loadInviteListLocal reads only the local blob.
+func (c *Client) loadInviteListLocal(ctx context.Context, account nostr.PubKey) (invite.InviteList, error) {
 	var list invite.InviteList
 	if c.cfg.Store == nil {
 		return list, nil
@@ -1311,11 +1331,22 @@ func (c *Client) LoadInviteList(ctx context.Context, account nostr.PubKey) (invi
 	return list, nil
 }
 
-// SaveInviteList persists the account's Invite List locally. With Config.BlobKey
-// set the blob is NIP-44 sealed; without it the legacy plaintext form is
-// written (tests and headless bots), and an existing plaintext list is read
-// either way.
+// SaveInviteList persists the account's Invite List locally and, best effort,
+// republishes the NIP-44-to-self copy so another device can recover it. With
+// Config.BlobKey set the local blob is NIP-44 sealed; without it the legacy
+// plaintext form is written (tests and headless bots).
 func (c *Client) SaveInviteList(ctx context.Context, account nostr.PubKey, list invite.InviteList) error {
+	if err := c.saveInviteListLocal(ctx, account, list); err != nil {
+		return err
+	}
+	// The local save is authoritative; a relay that rejects the copy must not
+	// fail the operation that changed the list.
+	c.publishInviteList(ctx, account, list)
+	return nil
+}
+
+// saveInviteListLocal writes only the local blob.
+func (c *Client) saveInviteListLocal(ctx context.Context, account nostr.PubKey, list invite.InviteList) error {
 	if c.cfg.Store == nil {
 		return nil
 	}

@@ -272,9 +272,21 @@ func TestRefreshInviteUnknownSigner(t *testing.T) {
 	}
 }
 
+// foldedRegistry reads this account's folded Invite Registry for the session's
+// community under the session lock.
+func foldedRegistry(t *testing.T, s *Session) (community.InviteRegistry, bool) {
+	t.Helper()
+	eid := community.InviteRegistryLocator(s.CommunityID(), s.Account())
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	reg, ok := s.state.Registry[eid]
+	return reg, ok
+}
+
 // TestSeveringRefoundRetiresCreatorLinks covers the refounder side of
 // CORD-06 §3: a containment must tombstone its own pre-sever links, not just
-// those of members adopting the rotation.
+// those of members adopting the rotation, and drop them from the Registry so
+// the community stops reading as Public (CORD-05 §5).
 func TestSeveringRefoundRetiresCreatorLinks(t *testing.T) {
 	ctx := context.Background()
 	pool := newFakePool()
@@ -297,9 +309,18 @@ func TestSeveringRefoundRetiresCreatorLinks(t *testing.T) {
 		t.Fatalf("create invite: %v", err)
 	}
 	link := inv.URL()
+	if before, ok := foldedRegistry(t, session); !ok || len(before.LinkSigners) != 1 {
+		t.Fatalf("registry before sever = %#v (ok=%v)", before, ok)
+	}
 
 	if _, err := session.Refound(ctx, RefoundOptions{Sever: true, At: c.Now()}); err != nil {
 		t.Fatalf("severing refound: %v", err)
+	}
+	// The compaction carries the Registry head into the new epoch, so the
+	// republished edition only folds once that head is available: a sync picks
+	// it up (the fresh-edition buffer retries automatically).
+	if _, err := session.SyncState(ctx); err != nil {
+		t.Fatalf("sync after sever: %v", err)
 	}
 	if _, err := c.ResolveLink(ctx, link, nostr.SubscriptionOptions{}); !errors.Is(err, invite.ErrRevoked) {
 		t.Fatalf("resolve after sever = %v, want ErrRevoked", err)
@@ -311,13 +332,34 @@ func TestSeveringRefoundRetiresCreatorLinks(t *testing.T) {
 	if len(list.Entries) != 0 || len(list.Tombstones) != 1 || list.Tombstones[0].Token != inv.Token {
 		t.Fatalf("list after sever = %#v", list)
 	}
-	// A link minted at the new epoch stands.
+	// The Registry must have been extended into the new epoch with the retired
+	// signer dropped, or the community keeps reading as Public.
+	after, ok := foldedRegistry(t, session)
+	if !ok {
+		t.Fatal("severing refound did not republish the registry")
+	}
+	if len(after.LinkSigners) != 0 {
+		t.Fatalf("registry after sever = %#v, want no live links", after)
+	}
+	eid := community.InviteRegistryLocator(session.CommunityID(), session.Account())
+	session.mu.Lock()
+	head, _, ok := session.state.Fold.Head(eid)
+	session.mu.Unlock()
+	if !ok || head.Version != 2 {
+		t.Fatalf("registry head after sever = %#v (ok=%v), want version 2", head, ok)
+	}
+
+	// A link minted at the new epoch stands and reappears in the Registry.
 	fresh, err := session.CreateInvite(ctx, InviteOptions{}, 1_700_000_020_000)
 	if err != nil {
 		t.Fatalf("create link at the new epoch: %v", err)
 	}
 	if _, err := c.ResolveLink(ctx, fresh.URL(), nostr.SubscriptionOptions{}); err != nil {
 		t.Fatalf("resolve fresh link: %v", err)
+	}
+	if reg, ok := foldedRegistry(t, session); !ok || len(reg.LinkSigners) != 1 ||
+		reg.LinkSigners[0] != fresh.LinkSigner.Public() {
+		t.Fatalf("registry after fresh link = %#v (ok=%v)", reg, ok)
 	}
 }
 

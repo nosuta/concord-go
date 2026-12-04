@@ -138,6 +138,9 @@ func (s *Session) Refound(ctx context.Context, opts RefoundOptions) (community.A
 	if !result.Complete {
 		return community.Access{}, errors.New("client: refounding publication incomplete")
 	}
+	// Snapshot the account's Registry head before the fold resets to the new
+	// epoch: a severing rotation must extend that chain (CORD-05 §5).
+	registryVersion, registryPrev, hadRegistry := s.inviteRegistryHead()
 	if err := s.adoptAccess(to, updates); err != nil {
 		return community.Access{}, err
 	}
@@ -154,7 +157,7 @@ func (s *Session) Refound(ctx context.Context, opts RefoundOptions) (community.A
 	if opts.Sever {
 		// CORD-06 §3: the refounder is a link creator too, so it retires its
 		// own pre-sever links just like a member adopting the rotation does.
-		s.retireLinksOnSever(ctx, to.RootEpoch)
+		s.retireLinksOnSever(ctx, to.RootEpoch, registryVersion, registryPrev, hadRegistry)
 	}
 	return to, nil
 }
@@ -347,6 +350,9 @@ func (s *Session) adoptBaseRekeyOpened(ctx context.Context, opened stream.Opened
 	if to.Legacy && newControlPK != (nostr.PubKey{}) {
 		to.Legacy = false
 	}
+	// The fold is about to reset, so snapshot this account's Registry head to
+	// extend it if the rotation turns out to be a severing one.
+	registryVersion, registryPrev, hadRegistry := s.inviteRegistryHead()
 	if err := s.adoptAccess(to, nil); err != nil {
 		return false, err
 	}
@@ -363,22 +369,28 @@ func (s *Session) adoptBaseRekeyOpened(ctx context.Context, opened stream.Opened
 	if sever {
 		// CORD-06 §3: retire this account's pre-sever public links and never
 		// refresh them into the new epoch. Links at the new epoch stand.
-		s.retireLinksOnSever(ctx, header.NewEpoch)
+		s.retireLinksOnSever(ctx, header.NewEpoch, registryVersion, registryPrev, hadRegistry)
 	}
 	return true, nil
 }
 
-// retireLinksOnSever tombstones this account's pre-sever public links and
-// never refreshes them into the new epoch (CORD-06 §3). Both the refounder and
-// a member adopting the rotation run it, so no creator keeps a live link that
-// should have died with the containment.
-func (s *Session) retireLinksOnSever(ctx context.Context, newEpoch uint64) {
+// retireLinksOnSever tombstones this account's pre-sever public links, never
+// refreshes them into the new epoch, and drops the retired signers from the
+// account's Registry (CORD-06 §3, CORD-05 §5). Both the refounder and a member
+// adopting the rotation run it, so no creator keeps a live link that should
+// have died with the containment.
+//
+// version/prev are the Registry head captured before adoptAccess reset the
+// fold: a compaction carries the registry chain into the new epoch unchanged,
+// so the new edition must extend it instead of restarting at version 1.
+func (s *Session) retireLinksOnSever(ctx context.Context, newEpoch, version uint64, prev *[32]byte, hadHead bool) {
+	at := s.client.Now()
 	list, err := s.client.LoadInviteList(ctx, s.account)
 	if err != nil {
 		s.emitError("sever-list", err)
 		return
 	}
-	updated, revocations, err := RetireLinksOnSever(ctx, list, s.communityID, newEpoch, s.client.Now())
+	updated, revocations, err := RetireLinksOnSever(ctx, list, s.communityID, newEpoch, at)
 	if err != nil {
 		s.emitError("sever-list", err)
 		return
@@ -390,6 +402,25 @@ func (s *Session) retireLinksOnSever(ctx context.Context, newEpoch uint64) {
 	}
 	if err := s.client.SaveInviteList(ctx, s.account, updated); err != nil {
 		s.emitError("sever-list", err)
+		return
+	}
+	if !hadHead {
+		return
+	}
+	// The Registry is the Community's Public/Private source of truth, so a
+	// retired link left in it keeps the Community reading as Public.
+	links := make([]nostr.PubKey, 0, len(updated.Entries))
+	for _, entry := range updated.Entries {
+		if entry.CommunityID == s.communityID {
+			links = append(links, entry.SignerSK.Public())
+		}
+	}
+	s.mu.Lock()
+	vac := s.controlVac()
+	s.mu.Unlock()
+	ts := nostr.Timestamp(int64(at) / 1000)
+	if err := s.publishInviteRegistry(ctx, links, version+1, prev, vac, ts); err != nil {
+		s.emitError("sever-registry", err)
 	}
 }
 

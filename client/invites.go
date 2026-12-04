@@ -282,12 +282,32 @@ func (s *Session) updateRegistry(ctx context.Context, link nostr.PubKey, add boo
 	if ok {
 		version, prev = head.Version+1, &hash
 	}
+	return s.publishInviteRegistry(ctx, links, version, prev, vac, ts)
+}
+
+// publishInviteRegistry seals and publishes one edition of this account's
+// Invite-link Registry (CORD-05 §5).
+func (s *Session) publishInviteRegistry(ctx context.Context, links []nostr.PubKey, version uint64, prev *[32]byte, vac *community.Vac, ts nostr.Timestamp) error {
 	rumor, err := community.RegistryRumor(s.communityID, s.account, version, prev, links, vac, ts)
 	if err != nil {
 		return err
 	}
 	_, err = s.PublishControl(ctx, rumor)
 	return err
+}
+
+// inviteRegistryHead snapshots this account's folded Registry head before a
+// rotation. adoptAccess resets the fold, so a severing rotation must extend
+// the chain from the head it captured rather than publish a stale version 1.
+func (s *Session) inviteRegistryHead() (uint64, *[32]byte, bool) {
+	eid := community.InviteRegistryLocator(s.communityID, s.account)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	head, hash, ok := s.state.Fold.Head(eid)
+	if !ok {
+		return 0, nil, false
+	}
+	return head.Version, &hash, true
 }
 
 // rememberInvite persists a minted entry in the account's Invite List.

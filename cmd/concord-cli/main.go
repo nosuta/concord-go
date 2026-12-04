@@ -54,7 +54,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		offline   bool
 	)
 	fs.StringVar(&storePath, "store", defaultStorePath(), "path to the local store database")
-	fs.StringVar(&secretHex, "secret", os.Getenv("CONCORD_SECRET"), "account secret key (64-char hex; or CONCORD_SECRET)")
+	// Never use the secret as a flag default: PrintDefaults would echo it in
+	// usage and on any parse error. The environment fallback is applied after
+	// parsing instead.
+	fs.StringVar(&secretHex, "secret", "", "account secret key (64-char hex; or CONCORD_SECRET)")
 	fs.Var(&relays, "relay", "relay URL (repeatable; or CONCORD_RELAYS comma-separated)")
 	fs.BoolVar(&offline, "offline", false, "do not use a relay pool (build and store events locally)")
 	fs.Usage = func() {
@@ -72,6 +75,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "  channel-update --community <hex> --channel <hex> [--name <n>] [--private|--public]")
 		fmt.Fprintln(stderr, "  channel-delete --community <hex> --channel <hex>")
 		fmt.Fprintln(stderr, "  channel-move --community <hex> --channel <hex> (--before <hex>|--after <hex>|--first|--last)")
+		fmt.Fprintln(stderr, "  channel-rekey --community <hex> --channel <hex>")
 		fmt.Fprintln(stderr, "  send        --community <hex> --channel <hex> --text <text>")
 		fmt.Fprintln(stderr, "  metadata    --community <hex> [--name <n>] [--description <d>] [--timer <seconds>] [--relay <url>]")
 		fmt.Fprintln(stderr, "  refound     --community <hex> [--remove <pubkey-hex>]...")
@@ -89,6 +93,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+	if secretHex == "" {
+		secretHex = os.Getenv("CONCORD_SECRET")
 	}
 	rest := fs.Args()
 	if len(rest) == 0 {

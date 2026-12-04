@@ -54,6 +54,106 @@ func TestCreateInviteIsPublicAndRevocable(t *testing.T) {
 	}
 }
 
+// TestCreateInvitePersistsLinkEntry is the restart contract: the link signer
+// secret must survive the process, because a lost secret can never refresh or
+// revoke the link (CORD-05 §4).
+func TestCreateInvitePersistsLinkEntry(t *testing.T) {
+	ctx := context.Background()
+	pool := newFakePool()
+	mem := store.NewMemStore()
+	t.Cleanup(func() { _ = mem.Close() })
+	first, err := New(Config{Pool: pool, Store: mem})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	owner, _ := first.AddAccount(nostr.SecretKey{3})
+	session, err := first.CreateCommunity(owner, CommunityOptions{Relays: []string{"wss://relay.example"}})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	inv, err := session.CreateInvite(ctx, InviteOptions{Label: "lobby", ExpiresAt: 1_900_000_000_000}, 1_700_000_000_000)
+	if err != nil {
+		t.Fatalf("create invite: %v", err)
+	}
+
+	list, err := first.LoadInviteList(ctx, owner)
+	if err != nil {
+		t.Fatalf("load list: %v", err)
+	}
+	if len(list.Entries) != 1 {
+		t.Fatalf("persisted %d entries, want 1", len(list.Entries))
+	}
+	entry := list.Entries[0]
+	if entry.Token != inv.Token || entry.SignerSK != inv.LinkSigner {
+		t.Fatalf("entry secret = %x/%x, want %x/%x", entry.Token, entry.SignerSK, inv.Token, inv.LinkSigner)
+	}
+	if entry.CommunityID != session.CommunityID() || entry.URL != inv.URL() {
+		t.Fatalf("entry binding = %x %q, want %x %q", entry.CommunityID, entry.URL, session.CommunityID(), inv.URL())
+	}
+	if entry.Label != "lobby" || entry.ExpiresAt != 1_900_000_000_000 || entry.CreatedAt != 1_700_000_000_000 {
+		t.Fatalf("entry metadata = %#v", entry)
+	}
+	if entry.Epoch != inv.Bundle.RootEpoch {
+		t.Fatalf("entry epoch = %d, want %d", entry.Epoch, inv.Bundle.RootEpoch)
+	}
+
+	// A second client over the same store models the next launch: the creator
+	// must still be able to read the secret to revoke the link.
+	second, err := New(Config{Pool: pool, Store: mem})
+	if err != nil {
+		t.Fatalf("second client: %v", err)
+	}
+	if _, err := second.AddAccount(nostr.SecretKey{3}); err != nil {
+		t.Fatalf("second account: %v", err)
+	}
+	reloaded, err := second.LoadInviteList(ctx, owner)
+	if err != nil {
+		t.Fatalf("reload list: %v", err)
+	}
+	if len(reloaded.Entries) != 1 || reloaded.Entries[0].SignerSK != inv.LinkSigner {
+		t.Fatalf("reloaded list = %#v", reloaded)
+	}
+}
+
+// TestRevokeInviteRetiresLinkEntry checks that a revoke leaves a terminal
+// tombstone and no live entry, so the list cannot resurrect the link.
+func TestRevokeInviteRetiresLinkEntry(t *testing.T) {
+	ctx := context.Background()
+	pool := newFakePool()
+	mem := store.NewMemStore()
+	t.Cleanup(func() { _ = mem.Close() })
+	c, err := New(Config{Pool: pool, Store: mem})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	owner, _ := c.AddAccount(nostr.SecretKey{3})
+	session, err := c.CreateCommunity(owner, CommunityOptions{Relays: []string{"wss://relay.example"}})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	inv, err := session.CreateInvite(ctx, InviteOptions{Label: "lobby"}, 1_700_000_000_000)
+	if err != nil {
+		t.Fatalf("create invite: %v", err)
+	}
+	if err := session.RevokeInvite(ctx, inv.LinkSigner, 1_700_000_001_000); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	list, err := c.LoadInviteList(ctx, owner)
+	if err != nil {
+		t.Fatalf("load list: %v", err)
+	}
+	if len(list.Entries) != 0 {
+		t.Fatalf("revoked link left %d entries", len(list.Entries))
+	}
+	if len(list.Tombstones) != 1 || list.Tombstones[0].Token != inv.Token ||
+		list.Tombstones[0].CommunityID != session.CommunityID() {
+		t.Fatalf("tombstones = %#v", list.Tombstones)
+	}
+	if _, ok := list.Find(inv.Token); ok {
+		t.Fatalf("revoked token still reads as live")
+	}
+}
+
 func TestCreateInviteCapsBootstrapRelays(t *testing.T) {
 	pool := newFakePool()
 	mem := store.NewMemStore()

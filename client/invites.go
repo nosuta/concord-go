@@ -32,6 +32,9 @@ type Invite struct {
 	Event nostr.Event
 }
 
+// URL renders the shareable bare `naddr#fragment` form the resolver accepts.
+func (i *Invite) URL() string { return i.Locator + "#" + i.Fragment }
+
 // CreateInvite mints a link token and signer, publishes the encrypted bundle
 // event, and extends the creator's Registry so the community reads as Public
 // (CORD-05 §1, §5).
@@ -58,20 +61,46 @@ func (s *Session) CreateInvite(ctx context.Context, opts InviteOptions, at wire.
 	if err != nil {
 		return nil, err
 	}
-	if err := s.client.publishEvent(ctx, s.relays, event); err != nil {
-		return nil, err
-	}
-	if err := s.updateRegistry(ctx, linkSigner.Public(), true, ts); err != nil {
-		return nil, err
-	}
-	return &Invite{
+	inv := &Invite{
 		Bundle:     bundle,
 		LinkSigner: linkSigner,
 		Token:      token,
 		Locator:    invite.Locator(linkSigner.Public(), s.relays),
 		Fragment:   fragment,
 		Event:      event,
-	}, nil
+	}
+	// Persist the signer before the bundle reaches a relay: it is the only way
+	// to refresh or revoke the link later (CORD-05 §4), so it must never exist
+	// in memory alone. A failure here publishes nothing.
+	entry := invite.InviteEntry{
+		Token:       token,
+		SignerSK:    linkSigner,
+		CommunityID: s.communityID,
+		URL:         inv.URL(),
+		Label:       opts.Label,
+		// Both clocks are the caller's unix milliseconds, like
+		// InviteOptions.ExpiresAt and the bundle's expires_at.
+		CreatedAt: int64(at),
+		ExpiresAt: opts.ExpiresAt,
+		Epoch:     bundle.RootEpoch,
+	}
+	if err := s.rememberInvite(ctx, entry); err != nil {
+		return nil, err
+	}
+	if err := s.client.publishEvent(ctx, s.relays, event); err != nil {
+		// The mint never reached a relay, so drop it again rather than leave
+		// a dead link in the creator's list.
+		if dropErr := s.forgetInvite(ctx, token); dropErr != nil {
+			s.emitError("invite-list", dropErr)
+		}
+		return nil, err
+	}
+	if err := s.updateRegistry(ctx, linkSigner.Public(), true, ts); err != nil {
+		// The bundle is live even though the Registry update failed, so the
+		// entry stays: the caller can retry the registry or revoke the link.
+		return nil, err
+	}
+	return inv, nil
 }
 
 // SendDirectInvite giftwraps the community's invite bundle straight to
@@ -119,7 +148,15 @@ func (s *Session) RevokeInvite(ctx context.Context, linkSigner nostr.SecretKey, 
 	if err := s.client.publishEvent(ctx, s.relays, event); err != nil {
 		return err
 	}
-	return s.updateRegistry(ctx, linkSigner.Public(), false, ts)
+	if err := s.updateRegistry(ctx, linkSigner.Public(), false, ts); err != nil {
+		return err
+	}
+	// The tombstone already landed, so bookkeeping is best effort: a store
+	// failure must not make the caller retry a revocation that took effect.
+	if err := s.retireInvite(ctx, linkSigner); err != nil {
+		s.emitError("invite-list", err)
+	}
+	return nil
 }
 
 // inviteBundle snapshots the community material a joiner needs: the access
@@ -199,4 +236,64 @@ func (s *Session) updateRegistry(ctx context.Context, link nostr.PubKey, add boo
 	}
 	_, err = s.PublishControl(ctx, rumor)
 	return err
+}
+
+// rememberInvite persists a minted entry in the account's Invite List.
+func (s *Session) rememberInvite(ctx context.Context, entry invite.InviteEntry) error {
+	list, err := s.client.LoadInviteList(ctx, s.account)
+	if err != nil {
+		return err
+	}
+	list.Add(entry)
+	return s.client.SaveInviteList(ctx, s.account, list)
+}
+
+// forgetInvite removes a token from the Invite List without tombstoning it.
+// It is for mints that never became links; a revoked link is retired instead.
+func (s *Session) forgetInvite(ctx context.Context, token [16]byte) error {
+	list, err := s.client.LoadInviteList(ctx, s.account)
+	if err != nil {
+		return err
+	}
+	kept := list.Entries[:0]
+	for _, e := range list.Entries {
+		if e.Token != token {
+			kept = append(kept, e)
+		}
+	}
+	list.Entries = kept
+	return s.client.SaveInviteList(ctx, s.account, list)
+}
+
+// retireInvite records the tombstone for a revoked link and drops its secret:
+// revocation is terminal (CORD-05 §4), so nothing here is needed again. A
+// link minted by an older client build has no entry, which is not an error.
+func (s *Session) retireInvite(ctx context.Context, signer nostr.SecretKey) error {
+	list, err := s.client.LoadInviteList(ctx, s.account)
+	if err != nil {
+		return err
+	}
+	var (
+		token       [16]byte
+		communityID [32]byte
+		found       bool
+	)
+	for _, e := range list.Entries {
+		if e.SignerSK == signer {
+			token, communityID, found = e.Token, e.CommunityID, true
+			break
+		}
+	}
+	if !found {
+		return nil
+	}
+	list.Revoke(token, communityID)
+	kept := list.Entries[:0]
+	for _, e := range list.Entries {
+		if e.Token != token {
+			kept = append(kept, e)
+		}
+	}
+	list.Entries = kept
+	return s.client.SaveInviteList(ctx, s.account, list)
 }

@@ -92,8 +92,16 @@ func (s *Session) Refound(ctx context.Context, opts RefoundOptions) (community.A
 			s.mu.Unlock()
 			return community.Access{}, err
 		}
+		// A private channel's key is its read capability (CORD-03 §2), so a
+		// refounding hands the next key only to survivors who may view the
+		// channel (CORD-06 §3). A legacy community has no per-channel standing,
+		// so there its keys follow the survivor set, the only rule it has.
+		recipients := members
+		if s.state.Roster.RolesV2Active() {
+			recipients = s.channelViewersLocked(members, ch.ID)
+		}
 		channels = append(channels, community.ChannelRekey{
-			ID: ch.ID, Epoch: ch.Epoch, PrevKey: *ch.Key, NewKey: newKey, Members: members,
+			ID: ch.ID, Epoch: ch.Epoch, PrevKey: *ch.Key, NewKey: newKey, Members: recipients,
 		})
 		updated := ch
 		updated.Key = &newKey
@@ -535,6 +543,32 @@ func (s *Session) controlHeads(ctx context.Context) ([]stream.Opened, error) {
 		out = append(out, h.opened)
 	}
 	return out, nil
+}
+
+// channelViewersLocked returns the survivors who may view channelID under the
+// forced-private rules, always including the refounder and the owner: the
+// rotator must keep the key it just minted. Callers hold s.mu.
+func (s *Session) channelViewersLocked(members []nostr.PubKey, channelID [32]byte) []nostr.PubKey {
+	out := make([]nostr.PubKey, 0, len(members)+1)
+	seen := make(map[nostr.PubKey]struct{}, len(members)+1)
+	add := func(pk nostr.PubKey) {
+		if pk == nostr.ZeroPK {
+			return
+		}
+		if _, ok := seen[pk]; ok {
+			return
+		}
+		seen[pk] = struct{}{}
+		out = append(out, pk)
+	}
+	add(s.account)
+	add(s.access.Identity.Owner)
+	for _, member := range members {
+		if s.state.WouldViewPrivate(member, channelID) {
+			add(member)
+		}
+	}
+	return out
 }
 
 // staffLocked returns the staff recipients among members: the owner and any

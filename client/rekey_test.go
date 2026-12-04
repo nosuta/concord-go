@@ -9,6 +9,88 @@ import (
 	"github.com/nosuta/nostr"
 )
 
+// TestRefoundPrivateChannelKeysFollowViewPermission covers CORD-03 §2 with
+// CORD-06 §3: a channel key is the read capability, so a refounding must hand
+// the next key only to survivors who may view the channel, not to every
+// survivor.
+func TestRefoundPrivateChannelKeysFollowViewPermission(t *testing.T) {
+	for _, granted := range []bool{false, true} {
+		name := "denied"
+		if granted {
+			name = "granted"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			c, session := newOwnerSession(t)
+			if _, err := session.PublishGenesis(ctx, "Testville", 1_700_000_000_000); err != nil {
+				t.Fatalf("genesis: %v", err)
+			}
+			ch, err := session.CreateChannel(ctx, community.ChannelDefinition{
+				Name:    "secret",
+				Private: true,
+			}, 1_700_000_001_000)
+			if err != nil {
+				t.Fatalf("create private channel: %v", err)
+			}
+			if !ch.Private || ch.Key == nil {
+				t.Fatalf("channel = %+v", ch)
+			}
+
+			memberKey := nostr.SecretKey{4}
+			member := memberKey.Public()
+			if _, err := c.AddAccount(memberKey); err != nil {
+				t.Fatalf("add member: %v", err)
+			}
+			// The member is a survivor, so the refounding must consider them.
+			wrap := guestbookWrap(t, session.Access(),
+				guestbookRumor(t, memberKey, community.KindJoinLeave, "join", 1_700_000_002_000), memberKey)
+			if err := session.ApplyOpened(ctx, community.PlaneGuestbook, [32]byte{},
+				openGuestbook(t, session.Access(), wrap)); err != nil {
+				t.Fatalf("apply join: %v", err)
+			}
+			if granted {
+				if err := session.SetChannelOverwrite(ctx, ch.ID, community.ACLMember,
+					[32]byte(member), community.PermViewChannel, 0, 1_700_000_003_000); err != nil {
+					t.Fatalf("grant view: %v", err)
+				}
+			}
+
+			prior := session.Access()
+			oldKey := *ch.Key
+			if _, err := session.Refound(ctx, RefoundOptions{At: 1_700_000_004_000}); err != nil {
+				t.Fatalf("refound: %v", err)
+			}
+
+			memberSession, err := c.OpenSession(member, memberView(prior))
+			if err != nil {
+				t.Fatalf("member session: %v", err)
+			}
+			if err := memberSession.AddChannel(community.Channel{
+				ID: ch.ID, Private: true, Key: &oldKey, Epoch: ch.Epoch,
+			}); err != nil {
+				t.Fatalf("member channel: %v", err)
+			}
+			if adopted, err := memberSession.AdoptBaseRekey(ctx); err != nil || !adopted {
+				t.Fatalf("base adopt = %v, %v", adopted, err)
+			}
+			advanced, err := memberSession.AdoptChannelRekeys(ctx)
+			if err != nil {
+				t.Fatalf("channel rekeys: %v", err)
+			}
+			got := memberSession.Channels()[0]
+			if granted {
+				if advanced != 1 || got.Epoch != ch.Epoch+1 || *got.Key == oldKey {
+					t.Fatalf("entitled member did not rotate: advanced=%d channel=%+v", advanced, got)
+				}
+				return
+			}
+			if advanced != 0 || got.Epoch != ch.Epoch {
+				t.Fatalf("non-viewer received the next key: advanced=%d channel=%+v", advanced, got)
+			}
+		})
+	}
+}
+
 // TestRefoundDerivedMembersKeepsJoiners covers a live failure: the refounder
 // must derive its recipient set from the folded Guestbook (joiners learned
 // from the Control/Guestbook planes), not from an empty local state, or it

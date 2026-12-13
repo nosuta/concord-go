@@ -8,6 +8,7 @@ package store
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/nosuta/nostr"
 )
@@ -109,6 +110,23 @@ func idIn(ids []nostr.ID, id nostr.ID) bool {
 		}
 	}
 	return false
+}
+
+// Pruner is the optional history-maintenance extension of [Store]. A backend
+// that can delete rows in SQL implements it so a sync pass does not load and
+// decode every stored chat wrap just to drop the old ones: on the Web worker
+// those eager reads are what raise the wasm high-water mark, and it never
+// shrinks. Callers fall back to Query+Delete when the store lacks it.
+type Pruner interface {
+	// TrimHistory keeps the newest keep events of a scope and removes older
+	// ones. The whole boundary second is preserved, because created_at is
+	// second-granular and a partial second could drop a newer message.
+	// It reports how many rows it removed.
+	TrimHistory(ctx context.Context, scope Scope, keep int) (int, error)
+	// PurgeExpired removes events whose NIP-40 expiration has passed at now
+	// and reports how many it removed. A store that predates the expiry
+	// column classifies those rows in bounded batches.
+	PurgeExpired(ctx context.Context, scope Scope, now time.Time) (int, error)
 }
 
 // Store is the local persistence boundary. Every method is safe for

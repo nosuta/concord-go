@@ -12,15 +12,18 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
+	"github.com/nosuta/concord-go/pkg/ephemeral"
 	"github.com/nosuta/concord-go/pkg/store"
 	"github.com/nosuta/concord-go/pkg/store/codec"
 	"github.com/nosuta/nostr"
 )
 
 // schemaVersion is bumped whenever the on-disk layout changes. v2 added the
-// cached decrypted-rumor column to events (STORE_TODO S2).
-const schemaVersion = 2
+// cached decrypted-rumor column to events (STORE_TODO S2); v3 adds expires_at
+// so expired chat wraps can be purged without decoding every row.
+const schemaVersion = 3
 
 // schemaStatements is the on-disk layout, split into one statement per
 // element. The web (OPFS) driver compiles only the first statement of a
@@ -36,6 +39,7 @@ var schemaStatements = []string{
     created_at INTEGER NOT NULL,
     event      BLOB    NOT NULL,
     rumor      BLOB,
+    expires_at INTEGER,
     PRIMARY KEY (address, id)
 ) WITHOUT ROWID`,
 	`CREATE INDEX IF NOT EXISTS events_by_created ON events(address, created_at)`,
@@ -125,9 +129,10 @@ func (s *Store) migrate(ctx context.Context) error {
 		}
 	}
 	// A database created before v2 has the events table without the cached
-	// rumor column; CREATE TABLE IF NOT EXISTS is a no-op on it, so add the
-	// column explicitly. Old rows keep a NULL rumor and are filled lazily.
-	if err := s.ensureRumorColumn(ctx); err != nil {
+	// rumor column, and one before v3 lacks expires_at; CREATE TABLE IF NOT
+	// EXISTS is a no-op on them, so add the columns explicitly. Old rows keep
+	// a NULL rumor and a NULL expires_at, both filled lazily.
+	if err := s.ensureEventsColumns(ctx); err != nil {
 		return err
 	}
 	if _, err := s.db.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
@@ -136,15 +141,15 @@ func (s *Store) migrate(ctx context.Context) error {
 	return nil
 }
 
-// ensureRumorColumn adds the cached decrypted-rumor column to a pre-v2 events
-// table. It is a no-op when the column already exists.
-func (s *Store) ensureRumorColumn(ctx context.Context) error {
+// ensureEventsColumns adds the columns introduced after v1 to an events table
+// created by an older version. Each ALTER is a no-op when the column exists.
+func (s *Store) ensureEventsColumns(ctx context.Context) error {
 	rows, err := s.db.QueryContext(ctx, "PRAGMA table_info(events)")
 	if err != nil {
 		return fmt.Errorf("sqlitestore: table_info(events): %w", err)
 	}
 	defer rows.Close()
-	hasRumor := false
+	hasRumor, hasExpires := false, false
 	for rows.Next() {
 		var (
 			cid       int
@@ -157,18 +162,25 @@ func (s *Store) ensureRumorColumn(ctx context.Context) error {
 		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
 			return fmt.Errorf("sqlitestore: scan table_info: %w", err)
 		}
-		if name == "rumor" {
+		switch name {
+		case "rumor":
 			hasRumor = true
+		case "expires_at":
+			hasExpires = true
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("sqlitestore: table_info rows: %w", err)
 	}
-	if hasRumor {
-		return nil
+	if !hasRumor {
+		if _, err := s.db.ExecContext(ctx, "ALTER TABLE events ADD COLUMN rumor BLOB"); err != nil {
+			return fmt.Errorf("sqlitestore: add rumor column: %w", err)
+		}
 	}
-	if _, err := s.db.ExecContext(ctx, "ALTER TABLE events ADD COLUMN rumor BLOB"); err != nil {
-		return fmt.Errorf("sqlitestore: add rumor column: %w", err)
+	if !hasExpires {
+		if _, err := s.db.ExecContext(ctx, "ALTER TABLE events ADD COLUMN expires_at INTEGER"); err != nil {
+			return fmt.Errorf("sqlitestore: add expires_at column: %w", err)
+		}
 	}
 	return nil
 }
@@ -215,8 +227,8 @@ func (s *Store) put(ctx context.Context, events []store.Event, replace bool) (in
 	// rumor column untouched rather than INSERT OR REPLACE (which deletes and
 	// re-inserts the row). PutNew keeps INSERT OR IGNORE so it reports the count
 	// of genuinely new rows.
-	const insertColumns = `(community, address, id, kind, pubkey, created_at, event)
-        VALUES (?, ?, ?, ?, ?, ?, ?)`
+	const insertColumns = `(community, address, id, kind, pubkey, created_at, event, expires_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
 	statement := "INSERT OR IGNORE INTO events " + insertColumns
 	if replace {
 		statement = `INSERT INTO events ` + insertColumns + `
@@ -225,7 +237,8 @@ func (s *Store) put(ctx context.Context, events []store.Event, replace bool) (in
             kind = excluded.kind,
             pubkey = excluded.pubkey,
             created_at = excluded.created_at,
-            event = excluded.event`
+            event = excluded.event,
+            expires_at = excluded.expires_at`
 	}
 	stmt, err := tx.PrepareContext(ctx, statement)
 	if err != nil {
@@ -247,6 +260,7 @@ func (s *Store) put(ctx context.Context, events []store.Event, replace bool) (in
 			ev.Event.PubKey[:],
 			int64(ev.Event.CreatedAt),
 			codec.Encode(ev.Event),
+			expiresAtOf(ev.Event),
 		)
 		if err != nil {
 			return 0, fmt.Errorf("sqlitestore: put %s: %w", id.Hex(), err)
@@ -263,6 +277,169 @@ func (s *Store) put(ctx context.Context, events []store.Event, replace bool) (in
 		return 0, fmt.Errorf("sqlitestore: commit: %w", err)
 	}
 	return added, nil
+}
+
+// expiresAtOf returns an event's NIP-40 deadline in Unix seconds, or 0 when it
+// never expires. A malformed or duplicated tag is treated as no expiry,
+// matching ephemeral.Expired, so a bad row can never be deleted early.
+func expiresAtOf(evt nostr.Event) int64 {
+	at, ok, err := ephemeral.Expiration(evt)
+	if !ok || err != nil {
+		return 0
+	}
+	return int64(at)
+}
+
+// TrimHistory implements store.Pruner. It removes every row older than the
+// whole boundary second of the keep-th newest event, in one statement, so a
+// sync pass never materializes the history it is pruning.
+func (s *Store) TrimHistory(ctx context.Context, scope store.Scope, keep int) (int, error) {
+	if keep < 1 {
+		return 0, nil
+	}
+	db, err := s.handle()
+	if err != nil {
+		return 0, err
+	}
+	result, err := db.ExecContext(ctx, `
+DELETE FROM events
+ WHERE community = ? AND address = ?
+   AND created_at < (
+       SELECT created_at FROM events
+        WHERE community = ? AND address = ?
+        ORDER BY created_at DESC, id DESC
+        LIMIT 1 OFFSET ?
+   )`,
+		scope.Community[:], scope.Address[:],
+		scope.Community[:], scope.Address[:], int64(keep-1),
+	)
+	if err != nil {
+		return 0, fmt.Errorf("sqlitestore: trim history: %w", err)
+	}
+	removed, err := result.RowsAffected()
+	if err != nil {
+		return 0, nil
+	}
+	return int(removed), nil
+}
+
+// legacyExpiryBatch bounds the rows a pre-v3 database classifies per call. The
+// column starts NULL for those rows; each batch decodes only a small window and
+// then records the answer, so the migration never loads a whole scope.
+const legacyExpiryBatch = 500
+
+// PurgeExpired implements store.Pruner. Known deadlines are a single indexed
+// DELETE. Rows written before the expires_at column are classified once in
+// bounded batches, then normal deletes take over.
+func (s *Store) PurgeExpired(ctx context.Context, scope store.Scope, now time.Time) (int, error) {
+	db, err := s.handle()
+	if err != nil {
+		return 0, err
+	}
+	removed := 0
+	result, err := db.ExecContext(ctx,
+		`DELETE FROM events
+		  WHERE community = ? AND address = ? AND expires_at > 0 AND expires_at <= ?`,
+		scope.Community[:], scope.Address[:], now.Unix(),
+	)
+	if err != nil {
+		return 0, fmt.Errorf("sqlitestore: purge expired: %w", err)
+	}
+	if n, err := result.RowsAffected(); err == nil {
+		removed += int(n)
+	}
+	for {
+		scanned, purged, err := s.classifyLegacyExpiry(ctx, db, scope, now.Unix())
+		if err != nil {
+			return removed, err
+		}
+		removed += purged
+		if scanned < legacyExpiryBatch {
+			return removed, nil
+		}
+	}
+}
+
+// classifyLegacyExpiry decodes one bounded batch of rows whose expires_at is
+// still NULL, records each row's real deadline (0 for none), and deletes the
+// ones already expired. It reports how many rows it examined and how many it
+// deleted.
+func (s *Store) classifyLegacyExpiry(ctx context.Context, db *sql.DB, scope store.Scope, nowSec int64) (scanned, purged int, err error) {
+	rows, err := db.QueryContext(ctx,
+		`SELECT id, event FROM events
+		  WHERE community = ? AND address = ? AND expires_at IS NULL
+		  LIMIT ?`,
+		scope.Community[:], scope.Address[:], legacyExpiryBatch,
+	)
+	if err != nil {
+		return 0, 0, fmt.Errorf("sqlitestore: scan legacy expiry: %w", err)
+	}
+	type classify struct {
+		id  []byte
+		exp int64
+	}
+	var updates []classify
+	var deletes [][]byte
+	for rows.Next() {
+		var (
+			id  []byte
+			raw []byte
+		)
+		if err := rows.Scan(&id, &raw); err != nil {
+			rows.Close()
+			return scanned, purged, fmt.Errorf("sqlitestore: scan legacy expiry row: %w", err)
+		}
+		scanned++
+		exp := int64(0)
+		if evt, derr := decode(raw); derr == nil {
+			exp = expiresAtOf(evt)
+		}
+		if exp > 0 && exp <= nowSec {
+			deletes = append(deletes, id)
+			continue
+		}
+		updates = append(updates, classify{id: id, exp: exp})
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return scanned, purged, fmt.Errorf("sqlitestore: scan legacy expiry rows: %w", err)
+	}
+	rows.Close()
+	if len(updates) == 0 && len(deletes) == 0 {
+		return scanned, 0, nil
+	}
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return scanned, 0, fmt.Errorf("sqlitestore: begin legacy expiry: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	update, err := tx.PrepareContext(ctx,
+		`UPDATE events SET expires_at = ? WHERE community = ? AND address = ? AND id = ?`)
+	if err != nil {
+		return scanned, 0, fmt.Errorf("sqlitestore: prepare legacy expiry: %w", err)
+	}
+	defer update.Close()
+	for _, u := range updates {
+		if _, err := update.ExecContext(ctx, u.exp, scope.Community[:], scope.Address[:], u.id); err != nil {
+			return scanned, 0, fmt.Errorf("sqlitestore: record legacy expiry: %w", err)
+		}
+	}
+	deleteStmt, err := tx.PrepareContext(ctx,
+		`DELETE FROM events WHERE community = ? AND address = ? AND id = ?`)
+	if err != nil {
+		return scanned, 0, fmt.Errorf("sqlitestore: prepare legacy purge: %w", err)
+	}
+	defer deleteStmt.Close()
+	for _, id := range deletes {
+		if _, err := deleteStmt.ExecContext(ctx, scope.Community[:], scope.Address[:], id); err != nil {
+			return scanned, 0, fmt.Errorf("sqlitestore: delete legacy expired: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return scanned, 0, fmt.Errorf("sqlitestore: commit legacy expiry: %w", err)
+	}
+	return scanned, len(deletes), nil
 }
 
 // Has reports whether an event is stored under the scope.

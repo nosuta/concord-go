@@ -2458,12 +2458,23 @@ func (s *Session) PurgeExpired(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	now := s.client.cfg.Now()
+	pruner, _ := s.client.cfg.Store.(store.Pruner)
 	removed := 0
 	for _, sc := range scopes {
 		if sc.plane != community.PlaneChat {
 			continue
 		}
 		scope := s.scope(sc.address)
+		// A SQL store deletes the expired rows without decoding them, which
+		// keeps a chat scope's whole history out of the Web worker's heap.
+		if pruner != nil {
+			n, err := pruner.PurgeExpired(ctx, scope, now)
+			if err != nil {
+				return removed, err
+			}
+			removed += n
+			continue
+		}
 		events, err := s.client.cfg.Store.Query(ctx, scope, store.Query{})
 		if err != nil {
 			return removed, err
@@ -2498,11 +2509,20 @@ func (s *Session) TrimChannelHistory(ctx context.Context, keep int) (int, error)
 		return 0, err
 	}
 	removed := 0
+	pruner, _ := s.client.cfg.Store.(store.Pruner)
 	for _, sc := range scopes {
 		if sc.plane != community.PlaneChat {
 			continue
 		}
 		scope := s.scope(sc.address)
+		if pruner != nil {
+			n, err := pruner.TrimHistory(ctx, scope, keep)
+			if err != nil {
+				return removed, err
+			}
+			removed += n
+			continue
+		}
 		events, err := s.client.cfg.Store.Query(ctx, scope, store.Query{Descending: true})
 		if err != nil {
 			return removed, err

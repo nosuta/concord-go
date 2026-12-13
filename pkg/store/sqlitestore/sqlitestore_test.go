@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/nosuta/concord-go/pkg/store"
 	"github.com/nosuta/concord-go/pkg/store/sqlitestore"
@@ -92,6 +93,138 @@ func TestSQLiteStoreMigratesV1AddsRumorColumn(t *testing.T) {
 	rows, _ = s.QueryScopes(ctx, []store.ScopeQuery{{Scope: scope, Query: store.Query{}}})
 	if len(rows) != 1 || len(rows[0]) != 1 || !rows[0][0].HasRumor || rows[0][0].Rumor.Content != "rumor" {
 		t.Fatalf("rumor after migrate = %#v, want cached", rows)
+	}
+}
+
+func TestSQLiteStorePrunesHistoryAndExpiry(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "prune.db")
+	s, err := sqlitestore.Open(path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	scope := store.Scope{Community: [32]byte{5}, Address: nostr.SecretKey{11}.Public()}
+	sk := nostr.SecretKey{11}
+
+	put := func(createdAt int64, content string, expiration string) {
+		tags := nostr.Tags{}
+		if expiration != "" {
+			tags = append(tags, nostr.Tag{"expiration", expiration})
+		}
+		evt := nostr.Event{Kind: 1, PubKey: sk.Public(), CreatedAt: nostr.Timestamp(createdAt), Content: content, Tags: tags}
+		if err := evt.Sign(sk); err != nil {
+			t.Fatalf("sign %s: %v", content, err)
+		}
+		if err := s.Put(ctx, store.Event{Scope: scope, Event: evt}); err != nil {
+			t.Fatalf("put %s: %v", content, err)
+		}
+	}
+
+	// 100, 101, 102, 102, 103: keeping the newest three preserves the whole
+	// boundary second, so only 100 and 101 are removed.
+	put(100, "a", "")
+	put(101, "b", "")
+	put(102, "c", "")
+	put(102, "d", "")
+	put(103, "e", "")
+	removed, err := s.TrimHistory(ctx, scope, 3)
+	if err != nil || removed != 2 {
+		t.Fatalf("TrimHistory = %d, %v; want 2", removed, err)
+	}
+	left, err := s.Query(ctx, scope, store.Query{})
+	if err != nil {
+		t.Fatalf("query after trim: %v", err)
+	}
+	if len(left) != 3 {
+		t.Fatalf("after trim rows = %d, want 3", len(left))
+	}
+	for _, evt := range left {
+		if evt.CreatedAt < 102 {
+			t.Fatalf("trim kept %d, want >= 102", evt.CreatedAt)
+		}
+	}
+	// Fewer rows than the keep count is a no-op.
+	if removed, err := s.TrimHistory(ctx, scope, 10); err != nil || removed != 0 {
+		t.Fatalf("TrimHistory keep=10 = %d, %v; want 0", removed, err)
+	}
+
+	// An expired event is deleted without decoding callers; a live one stays.
+	put(200, "expired", "150")
+	put(201, "live", "1000")
+	removed, err = s.PurgeExpired(ctx, scope, time.Unix(300, 0))
+	if err != nil || removed != 1 {
+		t.Fatalf("PurgeExpired = %d, %v; want 1", removed, err)
+	}
+	if removed, err := s.PurgeExpired(ctx, scope, time.Unix(300, 0)); err != nil || removed != 0 {
+		t.Fatalf("second PurgeExpired = %d, %v; want 0", removed, err)
+	}
+}
+
+func TestSQLiteStorePurgesLegacyRowsAfterMigration(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "legacy-expiry.db")
+	scope := store.Scope{Community: [32]byte{6}, Address: nostr.SecretKey{12}.Public()}
+	sk := nostr.SecretKey{12}
+	sign := func(createdAt int64, expiration string) nostr.Event {
+		tags := nostr.Tags{}
+		if expiration != "" {
+			tags = append(tags, nostr.Tag{"expiration", expiration})
+		}
+		evt := nostr.Event{Kind: 1, PubKey: sk.Public(), CreatedAt: nostr.Timestamp(createdAt), Content: "x", Tags: tags}
+		if err := evt.Sign(sk); err != nil {
+			t.Fatalf("sign: %v", err)
+		}
+		return evt
+	}
+	expired, live := sign(10, "100"), sign(11, "")
+
+	// Hand-build a v2 database: events has rumor but no expires_at, and both
+	// rows predate the classification.
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatalf("open raw: %v", err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE events (community BLOB NOT NULL, address BLOB NOT NULL, id BLOB NOT NULL,
+            kind INTEGER NOT NULL, pubkey BLOB NOT NULL, created_at INTEGER NOT NULL, event BLOB NOT NULL,
+            rumor BLOB, PRIMARY KEY (address, id)) WITHOUT ROWID`,
+		`CREATE TABLE cursors (community BLOB NOT NULL, address BLOB NOT NULL, cursor INTEGER NOT NULL,
+            PRIMARY KEY (community, address)) WITHOUT ROWID`,
+		`CREATE TABLE blobs (key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID`,
+		`PRAGMA user_version = 2`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("v2 schema: %v", err)
+		}
+	}
+	for _, evt := range []nostr.Event{expired, live} {
+		if _, err := db.Exec(
+			`INSERT INTO events (community, address, id, kind, pubkey, created_at, event) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			scope.Community[:], scope.Address[:], evt.ID[:], int64(evt.Kind), evt.PubKey[:], int64(evt.CreatedAt), evt.String(),
+		); err != nil {
+			t.Fatalf("legacy insert: %v", err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close raw: %v", err)
+	}
+
+	s, err := sqlitestore.Open(path)
+	if err != nil {
+		t.Fatalf("migrate open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	removed, err := s.PurgeExpired(ctx, scope, time.Unix(200, 0))
+	if err != nil || removed != 1 {
+		t.Fatalf("legacy PurgeExpired = %d, %v; want 1", removed, err)
+	}
+	left, err := s.Query(ctx, scope, store.Query{})
+	if err != nil {
+		t.Fatalf("query after legacy purge: %v", err)
+	}
+	if len(left) != 1 || left[0].ID != live.ID {
+		t.Fatalf("legacy purge left %#v, want only the live row", left)
 	}
 }
 

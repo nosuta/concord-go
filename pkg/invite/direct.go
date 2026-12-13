@@ -120,7 +120,7 @@ func OpenDirectInviteKeyer(ctx context.Context, wrap nostr.Event, recipient nost
 	if wrap.Kind != nostr.KindGiftWrap {
 		return Bundle{}, nostr.PubKey{}, 0, ErrNotInviteWrap
 	}
-	if !wrap.CheckID() || !wrap.VerifySignature() {
+	if !wrap.VerifyIDAndSignature() {
 		return Bundle{}, nostr.PubKey{}, 0, fmt.Errorf("%w: bad wrap signature", ErrDirectInvite)
 	}
 	if !addressedTo(wrap, recipient) {

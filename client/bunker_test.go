@@ -247,7 +247,7 @@ func TestAddBunkerAccountRegistersAndSigns(t *testing.T) {
 	if err := keyer.SignEvent(ctx, ev); err != nil {
 		t.Fatalf("SignEvent: %v", err)
 	}
-	if ev.PubKey != userKey.Public() || !ev.CheckID() || !ev.VerifySignature() {
+	if ev.PubKey != userKey.Public() || !ev.VerifyIDAndSignature() {
 		t.Fatalf("signed event invalid: %+v", ev)
 	}
 	if !fb.called("sign_event") {

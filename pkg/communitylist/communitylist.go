@@ -822,7 +822,7 @@ func EncodeEvent(f Fragment, index int, sk nostr.SecretKey, createdAt nostr.Time
 // OpenEvent verifies and decrypts one fragment event, returning the fragment
 // and its index.
 func OpenEvent(ev nostr.Event, sk nostr.SecretKey) (Fragment, int, error) {
-	if ev.Kind != KindCommunityList || !ev.CheckID() || !ev.VerifySignature() || ev.PubKey != sk.Public() {
+	if ev.Kind != KindCommunityList || !ev.VerifyIDAndSignature() || ev.PubKey != sk.Public() {
 		return Fragment{}, 0, ErrNotList
 	}
 	index := -1
@@ -863,7 +863,7 @@ func OpenEventKeyer(ctx context.Context, ev nostr.Event, keyer nostr.Keyer) (Fra
 	if err != nil {
 		return Fragment{}, 0, err
 	}
-	if ev.Kind != KindCommunityList || !ev.CheckID() || !ev.VerifySignature() || ev.PubKey != pub {
+	if ev.Kind != KindCommunityList || !ev.VerifyIDAndSignature() || ev.PubKey != pub {
 		return Fragment{}, 0, ErrNotList
 	}
 	index := -1

@@ -134,23 +134,44 @@ type Opened struct {
 	Rumor nostr.Event
 }
 
-// OpenEvent opens a single wrap against a keyset.
+// OpenEvent opens a single wrap against a keyset, verifying the wrap and its
+// seal.
 func OpenEvent(wrap nostr.Event, key KeySet) (Opened, error) {
+	return measuredOpen(wrap, key, false)
+}
+
+// OpenStoredEvent is OpenEvent for a wrap read back from the local store, which
+// was verified when it was written. It skips the Schnorr checks (the NIP-44
+// decryption stays) so folding a large community does not re-verify its whole
+// history on every start.
+func OpenStoredEvent(wrap nostr.Event, key KeySet) (Opened, error) {
+	return measuredOpen(wrap, key, true)
+}
+
+// measuredOpen wraps openEvent in the census instrumentation, so the measured
+// path stays a single pair of atomic adds regardless of how the open ends.
+func measuredOpen(wrap nostr.Event, key KeySet, stored bool) (Opened, error) {
 	start := time.Now()
-	opened, err := openEvent(wrap, key)
+	opened, err := openEvent(wrap, key, stored)
 	openEventCount.Add(1)
 	openEventNanos.Add(int64(time.Since(start)))
 	return opened, err
 }
 
-// openEvent is OpenEvent without the census instrumentation, so the measured
-// path stays a single pair of atomic adds regardless of how the open ends.
-func openEvent(wrap nostr.Event, key KeySet) (Opened, error) {
-	seal, err := giftwrap.OpenWrap(wrap, key.ReadView())
-	if err != nil {
-		return Opened{}, err
+// openEvent decrypts a wrap once and returns both the seal and its rumor.
+// Opening the seal twice (OpenWrap then OpenRumor) doubled the decrypt and
+// parse cost of every wrap in the allocation profile.
+func openEvent(wrap nostr.Event, key KeySet, stored bool) (Opened, error) {
+	var (
+		seal  nostr.Event
+		rumor nostr.Event
+		err   error
+	)
+	if stored {
+		seal, rumor, err = giftwrap.OpenStoredWrap(wrap, key.ReadView())
+	} else {
+		seal, rumor, err = giftwrap.OpenWrapAndRumor(wrap, key.ReadView())
 	}
-	rumor, err := giftwrap.OpenRumor(seal, key.ConvKey)
 	if err != nil {
 		return Opened{}, err
 	}

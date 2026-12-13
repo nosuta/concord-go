@@ -561,7 +561,7 @@ func InviteListEventWith(ctx context.Context, list InviteList, self nostr.PubKey
 // OpenInviteListEventWith decrypts a self-addressed Invite List through a
 // keyer, the counterpart to InviteListEventWith.
 func OpenInviteListEventWith(ctx context.Context, ev nostr.Event, self nostr.PubKey, keyer nostr.Keyer) (InviteList, error) {
-	if ev.Kind != KindInviteList || !ev.CheckID() || !ev.VerifySignature() {
+	if ev.Kind != KindInviteList || !ev.VerifyIDAndSignature() {
 		return InviteList{}, fmt.Errorf("%w: not a signed invite list", ErrInviteList)
 	}
 	if ev.PubKey != self {
@@ -576,7 +576,7 @@ func OpenInviteListEventWith(ctx context.Context, ev nostr.Event, self nostr.Pub
 
 // OpenInviteListEvent decrypts and validates a self-addressed Invite List.
 func OpenInviteListEvent(ev nostr.Event, self nostr.SecretKey) (InviteList, error) {
-	if ev.Kind != KindInviteList || !ev.CheckID() || !ev.VerifySignature() {
+	if ev.Kind != KindInviteList || !ev.VerifyIDAndSignature() {
 		return InviteList{}, fmt.Errorf("%w: not a signed invite list", ErrInviteList)
 	}
 	if ev.PubKey != self.Public() {

@@ -39,6 +39,16 @@ type WarmupOptions struct {
 	// client the eager per-channel pass mostly duplicates that work and delays
 	// the UI.
 	SkipChannels bool
+	// Only limits the warm-up to one community; the zero id warms every
+	// restored membership.
+	//
+	// Folding a membership's state planes is the largest allocation burst at
+	// startup, and WebAssembly memory never shrinks, so warming every community
+	// at once becomes a permanent floor on a Web client. A frontend that is
+	// about to open one community can warm just that one: the rail already
+	// paints from its persisted snapshot, the unread probe covers closed
+	// communities, and selecting another membership folds it on demand.
+	Only [32]byte
 }
 
 // WarmupResult reports what a login warm-up accomplished. Every field is
@@ -89,6 +99,15 @@ func (c *Client) WarmupCommunities(ctx context.Context, account nostr.PubKey, op
 		_, _ = c.SyncCommunityList(ctx, account)
 	}
 	sessions := c.accountOrderedSessions(account)
+	if only := opts.Only; only != ([32]byte{}) {
+		filtered := make([]*Session, 0, 1)
+		for _, session := range sessions {
+			if session.CommunityID() == only {
+				filtered = append(filtered, session)
+			}
+		}
+		sessions = filtered
+	}
 	if len(sessions) == 0 {
 		return WarmupResult{}, nil
 	}

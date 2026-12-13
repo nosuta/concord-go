@@ -51,7 +51,7 @@ func TestPublishProfilePublishesAndCaches(t *testing.T) {
 	if ev.CreatedAt != 1_700_000_000 {
 		t.Fatalf("created_at = %d, want 1700000000", ev.CreatedAt)
 	}
-	if !ev.CheckID() || !ev.VerifySignature() {
+	if !ev.VerifyIDAndSignature() {
 		t.Fatal("profile event not validly signed")
 	}
 	var content map[string]string

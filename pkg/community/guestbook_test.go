@@ -633,7 +633,7 @@ func TestGuestbookSnapshotEnvelopeIntegrity(t *testing.T) {
 		t.Fatalf("one wrap expected: %v, %v", wraps, err)
 	}
 	wrap := wraps[0]
-	if !wrap.CheckID() || !wrap.VerifySignature() {
+	if !wrap.VerifyIDAndSignature() {
 		t.Fatal("outer wrap must be signed at the group address")
 	}
 	if wrap.Kind != nostr.KindGiftWrap {

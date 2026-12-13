@@ -277,7 +277,7 @@ func (k *nip46Keyer) SignEvent(ctx context.Context, ev *nostr.Event) error {
 	if signed.PubKey != k.pub {
 		return errors.New("client: bunker signed with a different key")
 	}
-	if !signed.CheckID() || !signed.VerifySignature() {
+	if !signed.VerifyIDAndSignature() {
 		return errors.New("client: bunker returned an invalid signature")
 	}
 	*ev = signed

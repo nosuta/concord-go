@@ -123,7 +123,7 @@ func NewRefoundingPublication(base, compaction, channels, snapshots []nostr.Even
 	for stage, events := range [refoundingStages][]nostr.Event{base, compaction, channels, snapshots} {
 		p.batches[stage] = make([]nostr.Event, len(events))
 		for i, event := range events {
-			if event.Kind != nostr.KindGiftWrap || !event.CheckID() || !event.VerifySignature() {
+			if event.Kind != nostr.KindGiftWrap || !event.VerifyIDAndSignature() {
 				return nil, fmt.Errorf("community: invalid refounding wrap at stage %d index %d", stage, i)
 			}
 			p.batches[stage][i] = copyPublicationEvent(event)

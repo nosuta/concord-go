@@ -78,7 +78,7 @@ func VerifyGrant(ev nostr.Event, room, requestURL, method string, now nostr.Time
 	if ev.Kind != KindGrant {
 		return ErrGrant
 	}
-	if !ev.CheckID() || !ev.VerifySignature() {
+	if !ev.VerifyIDAndSignature() {
 		return ErrGrant
 	}
 	if ev.PubKey.Hex() != strings.ToLower(room) {

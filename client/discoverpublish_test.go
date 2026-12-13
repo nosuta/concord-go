@@ -45,7 +45,7 @@ func TestPublishDiscoverListing(t *testing.T) {
 		t.Fatalf("publish: %v", err)
 	}
 	if ev.Kind != discover.KindCommunityAnnouncement || ev.Content != link ||
-		ev.PubKey != account || !ev.CheckID() || !ev.VerifySignature() {
+		ev.PubKey != account || !ev.VerifyIDAndSignature() {
 		t.Fatalf("announcement = %#v", ev)
 	}
 

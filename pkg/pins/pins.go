@@ -258,7 +258,7 @@ func OpenEdit(entry Entry, channelID [32]byte) (nostr.Event, error) {
 }
 
 func openSealWithKeys(seal nostr.Event, keys []byte) (nostr.Event, error) {
-	if seal.Kind != 20013 || !seal.CheckID() || !seal.VerifySignature() {
+	if seal.Kind != 20013 || !seal.VerifyIDAndSignature() {
 		return nostr.Event{}, ErrPinVerification
 	}
 	plaintext, err := decryptWithKeys(seal.Content, keys)

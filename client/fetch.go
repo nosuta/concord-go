@@ -56,7 +56,7 @@ func (c *Client) FetchInviteBundle(ctx context.Context, linkSigner nostr.PubKey,
 		if evt.Kind != invite.KindInviteBundle || evt.PubKey != linkSigner {
 			continue
 		}
-		if !evt.CheckID() || !evt.VerifySignature() {
+		if !evt.VerifyIDAndSignature() {
 			continue
 		}
 		if !found || evt.CreatedAt > newest.CreatedAt {
@@ -195,7 +195,7 @@ func (c *Client) fetchNewest(ctx context.Context, relays []string, filter nostr.
 			return nostr.Event{}, err
 		}
 		evt := relayEvent.Event
-		if !evt.CheckID() || !evt.VerifySignature() {
+		if !evt.VerifyIDAndSignature() {
 			continue
 		}
 		if !found || evt.CreatedAt > newest.CreatedAt {

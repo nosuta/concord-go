@@ -686,7 +686,7 @@ func (c *Client) queryProfiles(ctx context.Context, relays []string, pubkeys []n
 	opts := nostr.SubscriptionOptions{MaxWaitForEOSE: profileEOSEWait}
 	for result := range c.cfg.Pool.FetchMany(ctx, relays, filter, opts) {
 		evt := result.Event
-		if !wanted[evt.PubKey] || !evt.CheckID() || !evt.VerifySignature() {
+		if !wanted[evt.PubKey] || !evt.VerifyIDAndSignature() {
 			continue
 		}
 		if existing, ok := out[evt.PubKey]; ok && existing.UpdatedAt >= evt.CreatedAt {

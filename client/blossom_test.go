@@ -58,7 +58,7 @@ func parseAuthHeader(t *testing.T, header string) nostr.Event {
 	if err := json.Unmarshal(raw, &evt); err != nil {
 		t.Fatalf("unmarshal token: %v", err)
 	}
-	if !evt.CheckID() || !evt.VerifySignature() {
+	if !evt.VerifyIDAndSignature() {
 		t.Fatalf("token is not a valid signed event")
 	}
 	return evt

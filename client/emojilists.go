@@ -259,7 +259,7 @@ func (c *Client) fetchEmojiSets(ctx context.Context, relays []string, account no
 	newest := make(map[string]nostr.Event, len(wanted))
 	for result := range c.cfg.Pool.FetchMany(ctx, mergeRelays(relays, hints), filter, nostr.SubscriptionOptions{MaxWaitForEOSE: profileEOSEWait}) {
 		evt := result.Event
-		if evt.Kind != KindEmojiSet || !evt.CheckID() || !evt.VerifySignature() {
+		if evt.Kind != KindEmojiSet || !evt.VerifyIDAndSignature() {
 			continue
 		}
 		d := evt.Tags.GetD()

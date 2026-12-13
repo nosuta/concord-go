@@ -139,7 +139,7 @@ func Open(ctx context.Context, wrap nostr.Event, account nostr.PubKey, signer no
 	if wrap.Kind != KindGiftWrap {
 		return Message{}, ErrNotGiftWrap
 	}
-	if !wrap.CheckID() || !wrap.VerifySignature() {
+	if !wrap.VerifyIDAndSignature() {
 		return Message{}, errors.New("dm: gift wrap signature invalid")
 	}
 	if !addressedTo(wrap, account) {

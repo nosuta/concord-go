@@ -508,7 +508,7 @@ func (c *Client) dmRelayListFrom(ctx context.Context, relays []string, account n
 		if evt.Kind != dm.KindDMRelayList || evt.PubKey != account {
 			continue
 		}
-		if !evt.CheckID() || !evt.VerifySignature() {
+		if !evt.VerifyIDAndSignature() {
 			continue
 		}
 		if !found || evt.CreatedAt > newest.CreatedAt {

@@ -205,3 +205,49 @@ func TestWarmupRequiresDependencies(t *testing.T) {
 		t.Fatalf("no pool: err = %v, want ErrNoPool", err)
 	}
 }
+
+// TestWarmupCommunitiesOnly proves the launch warm-up can be limited to the one
+// membership the frontend is about to open. Folding every membership at once is
+// the largest startup allocation burst, and on a Web client the resulting wasm
+// high-water mark never goes back down.
+func TestWarmupCommunitiesOnly(t *testing.T) {
+	ctx := context.Background()
+	const messages = 1
+	fresh, key, first, _ := warmupFixture(t, messages)
+	pub := key.Public()
+
+	second, err := first.client.CreateCommunity(pub, CommunityOptions{Relays: []string{"wss://relay.example"}})
+	if err != nil {
+		t.Fatalf("create second community: %v", err)
+	}
+	if err := first.client.PublishCommunityList(ctx, pub, nostr.Now()); err != nil {
+		t.Fatalf("publish list: %v", err)
+	}
+
+	result, err := fresh.WarmupCommunities(ctx, pub, WarmupOptions{
+		Only: first.CommunityID(),
+	})
+	if err != nil {
+		t.Fatalf("warmup: %v", err)
+	}
+	if result.Communities != 1 {
+		t.Fatalf("communities = %d, want 1", result.Communities)
+	}
+	warmed, ok := fresh.Session(first.CommunityID())
+	if !ok {
+		t.Fatal("requested membership was not opened")
+	}
+	if got := len(warmed.ActiveChannels()); got != 1 {
+		t.Fatalf("requested channels = %d, want 1", got)
+	}
+
+	// The other membership may be opened by the list sync, but it must not have
+	// been folded: that is what the caller saves by passing Only.
+	other, ok := fresh.Session(second.CommunityID())
+	if !ok {
+		return
+	}
+	if got := len(other.ActiveChannels()); got != 0 {
+		t.Fatalf("unrequested channels = %d, want 0 (folded despite Only)", got)
+	}
+}

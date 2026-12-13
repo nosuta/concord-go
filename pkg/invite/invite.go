@@ -455,7 +455,7 @@ func RevocationEvent(linkSigner nostr.SecretKey, createdAt nostr.Timestamp) (nos
 // OpenBundleEvent verifies and opens a fetched bundle at a link
 // coordinate. A tombstone yields ErrRevoked.
 func OpenBundleEvent(ev nostr.Event, token []byte) (Bundle, error) {
-	if ev.Kind != KindInviteBundle || !ev.CheckID() || !ev.VerifySignature() {
+	if ev.Kind != KindInviteBundle || !ev.VerifyIDAndSignature() {
 		return Bundle{}, fmt.Errorf("%w: not a signed bundle event", ErrBundle)
 	}
 	if !hasEmptyD(ev.Tags) {

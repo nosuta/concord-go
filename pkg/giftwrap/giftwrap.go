@@ -129,46 +129,88 @@ func GroupAdapter(publicKey nostr.PubKey, secretKey nostr.SecretKey, convKey [32
 	return ckGroup{PublicKey: publicKey, SecretKey: secretKey, ConvKey: convKey}
 }
 
+// openMode selects how much of a wrap is re-verified while opening it.
+type openMode struct {
+	// verify checks the wrap and seal signatures and the rumor id. Only a wrap
+	// read back from the local store (where it was verified when written) may
+	// skip those checks.
+	verify bool
+}
+
+var (
+	verifiedOpen = openMode{verify: true}
+	storedOpen   = openMode{}
+)
+
 // OpenWrap opens and fully verifies a stream wrap against the plane's group
 // key view: checks the author, verifies the wrap signature, decrypts the
 // content, and verifies the seal signature.
 func OpenWrap(wrap nostr.Event, view ReadView) (seal nostr.Event, err error) {
+	seal, _, err = openWrap(wrap, view, verifiedOpen)
+	return seal, err
+}
+
+// OpenWrapAndRumor opens a wrap once and returns both the seal and the rumor it
+// carries. OpenWrap followed by OpenRumor decrypts and parses the seal twice,
+// which is the hot path when a store fold opens many wraps.
+func OpenWrapAndRumor(wrap nostr.Event, view ReadView) (seal, rumor nostr.Event, err error) {
+	return openWrap(wrap, view, verifiedOpen)
+}
+
+// OpenStoredWrap is OpenWrapAndRumor for a wrap read back from the local store.
+//
+// Store writes happen only after ingest has verified the wrap and its seal, so
+// the expensive Schnorr checks are skipped here: a fold of a large community
+// otherwise re-serializes and re-verifies every stored event on every start.
+// The structural checks (kind, tags, address, seal and rumor identity) are
+// still applied, so a corrupt row cannot produce a mismatched rumor.
+func OpenStoredWrap(wrap nostr.Event, view ReadView) (seal, rumor nostr.Event, err error) {
+	return openWrap(wrap, view, storedOpen)
+}
+
+func openWrap(wrap nostr.Event, view ReadView, mode openMode) (seal, rumor nostr.Event, err error) {
 	if wrap.Kind != KindStreamWrap && wrap.Kind != KindEphemeralWrap {
-		return seal, ErrNotStreamWrap
+		return seal, rumor, ErrNotStreamWrap
 	}
-	if err := wire.CheckEventSize([]byte(wrap.String())); err != nil {
-		return seal, err
+	if mode.verify {
+		// A live wrap is size-checked before it is parsed; a stored wrap was
+		// checked at ingest, and serializing it again here was a measurable
+		// share of the fold's allocation.
+		if err := wire.CheckEventSize([]byte(wrap.String())); err != nil {
+			return seal, rumor, err
+		}
 	}
 	if err := validateWrapTags(wrap.Tags); err != nil {
-		return seal, err
+		return seal, rumor, err
 	}
 	if wrap.PubKey != view.Address {
-		return seal, fmt.Errorf("giftwrap: wrap pubkey %s does not match stream address %s", wrap.PubKey, view.Address)
+		return seal, rumor, fmt.Errorf("giftwrap: wrap pubkey %s does not match stream address %s", wrap.PubKey, view.Address)
 	}
-	if !wrap.CheckID() || !wrap.VerifySignature() {
-		return seal, errors.New("giftwrap: wrap signature invalid")
+	if mode.verify && !wrap.VerifyIDAndSignature() {
+		return seal, rumor, errors.New("giftwrap: wrap signature invalid")
 	}
 	plain, err := nip44.Decrypt(wrap.Content, view.ConvKey)
 	if err != nil {
-		return seal, fmt.Errorf("giftwrap: cannot open wrap: %w", err)
+		return seal, rumor, fmt.Errorf("giftwrap: cannot open wrap: %w", err)
 	}
 	if err := wire.CheckPlaintext(len(plain)); err != nil {
-		return seal, err
+		return seal, rumor, err
 	}
 	if err := unmarshalEvent([]byte(plain), &seal); err != nil {
-		return seal, fmt.Errorf("giftwrap: seal is invalid json: %w", err)
+		return seal, rumor, fmt.Errorf("giftwrap: seal is invalid json: %w", err)
 	}
 	if seal.Kind != KindSealEncrypted && seal.Kind != KindSealPlaintext {
-		return seal, ErrWrongSealKind
+		return seal, rumor, ErrWrongSealKind
 	}
 	// The wrap timestamp is deliberately free to differ from the seal's:
 	// CORD-06 compaction re-wraps a signed seal into a new epoch, so the new
 	// wrap carries the compaction time while the seal (and its rumor) keep
 	// their original, signature-bound created_at (CORD-01).
-	if _, err := OpenRumor(seal, view.ConvKey); err != nil {
-		return nostr.Event{}, err
+	rumor, err = openSeal(seal, view.ConvKey, mode)
+	if err != nil {
+		return nostr.Event{}, nostr.Event{}, err
 	}
-	return seal, nil
+	return seal, rumor, nil
 }
 
 // SealContent returns the seal's content for a rumor: NIP-44 ciphertext
@@ -225,11 +267,15 @@ func validSecret(key nostr.SecretKey) bool {
 }
 
 func OpenRumor(seal nostr.Event, convKey [32]byte) (nostr.Event, error) {
+	return openSeal(seal, convKey, verifiedOpen)
+}
+
+func openSeal(seal nostr.Event, convKey [32]byte, mode openMode) (nostr.Event, error) {
 	var rumor nostr.Event
 	if seal.Kind != KindSealEncrypted && seal.Kind != KindSealPlaintext {
 		return rumor, ErrWrongSealKind
 	}
-	if !seal.CheckID() || !seal.VerifySignature() || len(seal.Tags) != 0 {
+	if len(seal.Tags) != 0 || (mode.verify && !seal.VerifyIDAndSignature()) {
 		return rumor, errors.New("giftwrap: invalid seal")
 	}
 	plain := seal.Content
@@ -246,8 +292,11 @@ func OpenRumor(seal nostr.Event, convKey [32]byte) (nostr.Event, error) {
 	if err := unmarshalEvent([]byte(plain), &rumor); err != nil {
 		return rumor, fmt.Errorf("giftwrap: decode rumor: %w", err)
 	}
-	if rumor.PubKey != seal.PubKey || rumor.CreatedAt != seal.CreatedAt || rumor.Sig != ([64]byte{}) || !rumor.CheckID() {
-		return nostr.Event{}, errors.New("giftwrap: invalid rumor identity, timestamp or id")
+	if rumor.PubKey != seal.PubKey || rumor.CreatedAt != seal.CreatedAt || rumor.Sig != ([64]byte{}) {
+		return nostr.Event{}, errors.New("giftwrap: invalid rumor identity or timestamp")
+	}
+	if mode.verify && !rumor.CheckID() {
+		return nostr.Event{}, errors.New("giftwrap: invalid rumor id")
 	}
 	if _, err := wire.ParseMS(rumor); err != nil {
 		return nostr.Event{}, err

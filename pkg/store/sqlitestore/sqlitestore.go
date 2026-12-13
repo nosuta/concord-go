@@ -601,6 +601,8 @@ func (s *Store) RumorByID(ctx context.Context, scope store.Scope, id nostr.ID) (
 	if err != nil {
 		return store.OpenedEvent{}, false, err
 	}
+	// sql.RawBytes is only valid with Rows.Scan, so a single-row lookup keeps
+	// the ordinary []byte copy (it is not the fold hot path).
 	var raw, rumorRaw []byte
 	err = db.QueryRowContext(ctx,
 		`SELECT event, rumor FROM events
@@ -702,7 +704,11 @@ func (s *Store) Query(ctx context.Context, scope store.Scope, q store.Query) ([]
 
 	var out []nostr.Event
 	for rows.Next() {
-		var raw []byte
+		// sql.RawBytes avoids database/sql cloning every blob into a new slice
+		// (bytes.Clone was 7.7% of a Web worker's allocation profile). The
+		// buffer is only valid until the next Scan, and decode copies what it
+		// keeps, so nothing outlives the row.
+		var raw sql.RawBytes
 		if err := rows.Scan(&raw); err != nil {
 			return nil, fmt.Errorf("sqlitestore: scan: %w", err)
 		}
@@ -830,10 +836,12 @@ func (s *Store) QueryScopes(ctx context.Context, queries []store.ScopeQuery) ([]
 
 	out := make([][]store.OpenedEvent, len(queries))
 	for rows.Next() {
+		// RawBytes: the fold reads every stored row of a scope, and a clone per
+		// blob per row was a top allocation site. Both are decoded immediately.
 		var (
 			qidx  int
-			raw   []byte
-			rumor []byte
+			raw   sql.RawBytes
+			rumor sql.RawBytes
 		)
 		if err := rows.Scan(&qidx, &raw, &rumor); err != nil {
 			return nil, fmt.Errorf("sqlitestore: scan opened: %w", err)

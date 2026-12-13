@@ -58,7 +58,7 @@ func (c *Client) relayListFrom(ctx context.Context, relays []string, account nos
 		if evt.Kind != nostr.KindRelayListMetadata || evt.PubKey != account {
 			continue
 		}
-		if !evt.CheckID() || !evt.VerifySignature() {
+		if !evt.VerifyIDAndSignature() {
 			continue
 		}
 		if !found || evt.CreatedAt > newest.CreatedAt {

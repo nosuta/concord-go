@@ -738,7 +738,7 @@ func (s *Session) queryOpenedScopes(ctx context.Context, scopes []planeScope, qu
 			if results[i][j].HasRumor {
 				continue
 			}
-			opened, err := stream.OpenEvent(results[i][j].Event, sc.keys)
+			opened, err := stream.OpenStoredEvent(results[i][j].Event, sc.keys)
 			if err != nil {
 				continue
 			}
@@ -2753,7 +2753,7 @@ func (s *Session) foldStored(ctx context.Context, sc planeScope) error {
 			}
 		}
 		if opened.Rumor.ID == (nostr.ID{}) {
-			opened, err = stream.OpenEvent(wrap, sc.keys)
+			opened, err = stream.OpenStoredEvent(wrap, sc.keys)
 			if err != nil {
 				continue
 			}
@@ -4183,7 +4183,7 @@ func (s *Session) backfillChannelAccess(ctx context.Context, channelID [32]byte,
 	}
 	served := map[[32]byte]bool{}
 	for _, ev := range results[0] {
-		opened, err := stream.OpenEvent(ev.Event, accessKeys.ReadView())
+		opened, err := stream.OpenStoredEvent(ev.Event, accessKeys.ReadView())
 		if err != nil {
 			continue
 		}

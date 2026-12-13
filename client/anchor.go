@@ -83,7 +83,7 @@ func (c *Client) verifyBundleAnchor(ctx context.Context, b invite.Bundle, access
 		if evt.Kind != nostr.KindGiftWrap || evt.PubKey != keys.Address {
 			continue
 		}
-		if !evt.CheckID() || !evt.VerifySignature() {
+		if !evt.VerifyIDAndSignature() {
 			continue
 		}
 		opened, err := stream.OpenEvent(evt, read)

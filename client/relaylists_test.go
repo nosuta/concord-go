@@ -65,7 +65,7 @@ func TestPublishRelayListMarksReadWrite(t *testing.T) {
 	if ev.CreatedAt != 1_700_000_000 {
 		t.Fatalf("created_at = %d, want 1700000000", ev.CreatedAt)
 	}
-	if !ev.CheckID() || !ev.VerifySignature() {
+	if !ev.VerifyIDAndSignature() {
 		t.Fatal("relay list not validly signed")
 	}
 	if got := relayMarkers(ev); got["wss://write.example"] != "write" ||
@@ -101,7 +101,7 @@ func TestPublishDmRelayList(t *testing.T) {
 	if got := dm.Relays(ev); len(got) != 2 || got[0] != "wss://dm1.example" || got[1] != "wss://dm2.example" {
 		t.Fatalf("dm relays = %v", got)
 	}
-	if !ev.CheckID() || !ev.VerifySignature() {
+	if !ev.VerifyIDAndSignature() {
 		t.Fatal("DM relay list not validly signed")
 	}
 }

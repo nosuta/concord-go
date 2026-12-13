@@ -183,7 +183,7 @@ func (s *Session) pinEntry(ctx context.Context, channelID [32]byte, messageID no
 		return pins.Entry{}, err
 	}
 	for _, wrap := range wraps {
-		opened, err := stream.OpenEvent(wrap, sc.keys)
+		opened, err := stream.OpenStoredEvent(wrap, sc.keys)
 		if err != nil || opened.Rumor.ID != messageID {
 			continue
 		}

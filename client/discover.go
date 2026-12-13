@@ -177,7 +177,7 @@ func (c *Client) drainEvents(ctx context.Context, filter nostr.Filter) []nostr.E
 			break
 		}
 		ev := relayEvent.Event
-		if !ev.CheckID() || !ev.VerifySignature() {
+		if !ev.VerifyIDAndSignature() {
 			continue
 		}
 		out = append(out, ev)

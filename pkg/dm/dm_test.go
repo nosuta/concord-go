@@ -56,7 +56,7 @@ func TestSealOpenRoundTrip(t *testing.T) {
 	if toSelf.Kind != KindGiftWrap || toPeer.Kind != KindGiftWrap {
 		t.Fatalf("wrap kinds = %d/%d, want 1059", toSelf.Kind, toPeer.Kind)
 	}
-	if !toSelf.CheckID() || !toSelf.VerifySignature() || !toPeer.CheckID() || !toPeer.VerifySignature() {
+	if !toSelf.VerifyIDAndSignature() || !toPeer.VerifyIDAndSignature() {
 		t.Fatal("gift wrap not validly signed")
 	}
 

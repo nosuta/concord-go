@@ -321,6 +321,12 @@ func (s *Syncer) syncBatch(ctx context.Context, scopes []ScopeFilter, relays []s
 	return passResults(pass), runErr
 }
 
+// syncFlushBatch bounds how many decoded wraps one scope holds before they are
+// written. A coalesced page can carry hundreds of envelopes per scope; keeping
+// them all alive until the page ends is what makes a sync burst raise the Web
+// worker's wasm high-water mark, and wasm memory never shrinks.
+const syncFlushBatch = 128
+
 // fetchBatch drains one coalesced page, demuxes the accepted wraps back to
 // their scope by author, and writes each scope's share in one batch. It
 // returns the number of accepted wraps and the page's oldest accepted
@@ -349,6 +355,16 @@ func (s *Syncer) fetchBatch(ctx context.Context, fetcher BatchFetcher, pass []sc
 		count++
 		if evt.CreatedAt > pass[idx].maxSeen {
 			pass[idx].maxSeen = evt.CreatedAt
+		}
+		// Flush a scope's share as it fills, so one wide page cannot pin every
+		// decoded event until the relay queue drains.
+		if len(batches[idx]) >= syncFlushBatch {
+			added, err := s.Store.PutNew(ctx, batches[idx]...)
+			if err != nil {
+				return count, pageMin, err
+			}
+			pass[idx].stored += added
+			batches[idx] = nil
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -398,6 +414,18 @@ func sharedUntil(scopes []ScopeFilter) nostr.Timestamp {
 func (s *Syncer) fetchPage(ctx context.Context, scope Scope, relays []string, filter nostr.Filter, opts nostr.SubscriptionOptions) (count, stored int, pageMin, pageMax nostr.Timestamp, err error) {
 	events := s.Pool.FetchMany(ctx, relays, filter, opts)
 	var batch []Event
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		added, putErr := s.Store.PutNew(ctx, batch...)
+		if putErr != nil {
+			return putErr
+		}
+		stored += added
+		batch = nil
+		return nil
+	}
 	for relayEvent := range events {
 		if err := ctx.Err(); err != nil {
 			return count, stored, pageMin, pageMax, err
@@ -414,16 +442,17 @@ func (s *Syncer) fetchPage(ctx context.Context, scope Scope, relays []string, fi
 			pageMax = evt.CreatedAt
 		}
 		batch = append(batch, Event{Scope: scope, Event: evt})
+		if len(batch) >= syncFlushBatch {
+			if err := flush(); err != nil {
+				return count, stored, pageMin, pageMax, err
+			}
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return count, stored, pageMin, pageMax, err
 	}
-	if len(batch) == 0 {
-		return count, stored, pageMin, pageMax, nil
-	}
-	stored, err = s.Store.PutNew(ctx, batch...)
-	if err != nil {
-		return count, 0, pageMin, pageMax, err
+	if err := flush(); err != nil {
+		return count, stored, pageMin, pageMax, err
 	}
 	return count, stored, pageMin, pageMax, nil
 }

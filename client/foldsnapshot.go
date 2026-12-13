@@ -111,6 +111,10 @@ func (s *Session) restoreFoldSnapshot(ctx context.Context, scopes []planeScope) 
 	for id := range ids {
 		s.folded[id] = struct{}{}
 	}
+	// The snapshot just restored matches the stored wraps, so a following sync
+	// pass can skip re-marshalling it.
+	s.foldSnapshotSaved = true
+	s.foldSnapshotDigest = digest
 	s.mu.Unlock()
 	return true, nil
 }
@@ -127,6 +131,13 @@ func (s *Session) persistFoldSnapshot(ctx context.Context, scopes []planeScope) 
 		return
 	}
 	s.mu.Lock()
+	if s.foldSnapshotSaved && s.foldSnapshotDigest == digest {
+		// The stored wraps are the same as the persisted snapshot's, so the
+		// folded state is unchanged: re-marshalling it here was one of the
+		// largest allocation sites in a Web worker's profile.
+		s.mu.Unlock()
+		return
+	}
 	state, err := s.state.Snapshot()
 	s.mu.Unlock()
 	if err != nil {
@@ -136,5 +147,11 @@ func (s *Session) persistFoldSnapshot(ctx context.Context, scopes []planeScope) 
 	if err != nil {
 		return
 	}
-	_ = st.PutBlob(ctx, foldSnapshotKey(s.account, s.communityID), encoded)
+	if err := st.PutBlob(ctx, foldSnapshotKey(s.account, s.communityID), encoded); err != nil {
+		return
+	}
+	s.mu.Lock()
+	s.foldSnapshotSaved = true
+	s.foldSnapshotDigest = digest
+	s.mu.Unlock()
 }

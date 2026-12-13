@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -15,6 +16,7 @@ import (
 	"github.com/nosuta/concord-go/pkg/giftwrap"
 	"github.com/nosuta/concord-go/pkg/invite"
 	"github.com/nosuta/concord-go/pkg/store"
+	"github.com/nosuta/concord-go/pkg/store/codec"
 	"github.com/nosuta/concord-go/pkg/stream"
 	"github.com/nosuta/concord-go/pkg/typing"
 	"github.com/nosuta/concord-go/pkg/voice"
@@ -95,6 +97,11 @@ type Session struct {
 	// each pass re-queries every folded scope's whole store (perf). It is
 	// cleared when the epoch changes (adoptAccess).
 	loaded bool
+	// foldSnapshotSaved/foldDigest memoize the last persisted fold snapshot. A
+	// sync pass that stored nothing would otherwise re-marshal the whole
+	// community state (members, roles, editions) on every pass.
+	foldSnapshotSaved  bool
+	foldSnapshotDigest string
 	// chatScopes caches each channel's derived Chat Plane scope. Key derivation
 	// is an ECDH per channel, so recomputing it for every Load/Sync/Run is the
 	// dominant cost of a channel list with many channels. Entries are dropped
@@ -2232,7 +2239,8 @@ func (s *Session) sync(ctx context.Context, includeChat bool) (SyncResult, error
 		runErr = err
 	}
 	// Fold every plane the pass touched, even after a partial failure: the
-	// wraps are already stored, and folding is idempotent.
+	// wraps are already stored, and folding is idempotent. foldStored itself
+	// returns early when the scope's stored wraps are all folded already.
 	for _, sc := range planes {
 		if err := s.foldStored(ctx, sc); err != nil {
 			if runErr == nil {
@@ -2716,6 +2724,26 @@ func lowestVersion(buf map[uint64][]nostr.Event) (uint64, bool) {
 // arrived live (and was folded in memory) is cached the next time it is folded
 // from the store.
 func (s *Session) foldStored(ctx context.Context, sc planeScope) error {
+	// A sync pass folds every plane it covers, so this runs often. Reading the
+	// scope's ids (one column, no decode) and comparing them with the folded set
+	// is far cheaper than reading, decoding and opening every stored event; a
+	// routine sync with nothing new used to pay the full read.
+	ids, err := s.client.cfg.Store.IDs(ctx, s.scope(sc.address), store.Query{})
+	if err != nil {
+		return err
+	}
+	pending := false
+	s.mu.Lock()
+	for _, id := range ids {
+		if _, ok := s.folded[id]; !ok {
+			pending = true
+			break
+		}
+	}
+	s.mu.Unlock()
+	if !pending {
+		return nil
+	}
 	events, err := s.client.cfg.Store.Query(ctx, s.scope(sc.address), store.Query{})
 	if err != nil {
 		return err
@@ -2782,10 +2810,17 @@ func (s *Session) foldStored(ctx context.Context, sc planeScope) error {
 
 // openedCacheVersion tags the persisted opened-rumor cache; a mismatch (e.g. a
 // format change) discards it and the wraps are re-opened.
-const openedCacheVersion = 1
+//
+// Version 2 is a compact binary layout: version byte, uvarint entry count, then
+// per entry a 32-byte wrap id, a uvarint rumor length and the codec-encoded
+// rumor. The version-1 JSON form (one raw JSON message per entry) made the
+// standard library re-validate and reformat every nested rumor on both sides,
+// which showed up as a top allocation site even though the cache is local
+// state. Version-1 blobs are still read.
+const openedCacheVersion = 2
 
-// openedCacheEntry is one cached wrap→rumor mapping. The wrap id keys it; the
-// rumor is the decrypted, verified event as authored.
+// openedCacheEntry/openedCacheBlob are the legacy (version 1) JSON form, kept
+// so an existing cache survives the upgrade.
 type openedCacheEntry struct {
 	WrapID string          `json:"wrap_id"`
 	Rumor  json.RawMessage `json:"rumor"`
@@ -2811,19 +2846,93 @@ func (s *Session) loadOpenedCache(ctx context.Context, sc planeScope) map[string
 	if err != nil || !ok || len(raw) == 0 {
 		return nil
 	}
-	var blob openedCacheBlob
-	if err := json.Unmarshal(raw, &blob); err != nil || blob.Version != openedCacheVersion {
+	return decodeOpenedCache(raw)
+}
+
+// decodeOpenedCache reads the current binary form, or the legacy JSON form.
+func decodeOpenedCache(raw []byte) map[string]nostr.Event {
+	switch {
+	case raw[0] == openedCacheVersion:
+		return decodeOpenedCacheBinary(raw[1:])
+	case raw[0] == '{':
+		var blob openedCacheBlob
+		if err := json.Unmarshal(raw, &blob); err != nil {
+			return nil
+		}
+		out := make(map[string]nostr.Event, len(blob.Entries))
+		for _, e := range blob.Entries {
+			var rumor nostr.Event
+			if err := json.Unmarshal(e.Rumor, &rumor); err != nil {
+				continue
+			}
+			out[e.WrapID] = rumor
+		}
+		return out
+	default:
 		return nil
 	}
-	out := make(map[string]nostr.Event, len(blob.Entries))
-	for _, e := range blob.Entries {
-		var rumor nostr.Event
-		if err := json.Unmarshal(e.Rumor, &rumor); err != nil {
-			continue
+}
+
+func decodeOpenedCacheBinary(body []byte) map[string]nostr.Event {
+	count, n := binary.Uvarint(body)
+	if n <= 0 {
+		return nil
+	}
+	body = body[n:]
+	out := make(map[string]nostr.Event, count)
+	for i := uint64(0); i < count; i++ {
+		if len(body) < 32 {
+			return nil
 		}
-		out[e.WrapID] = rumor
+		var wrapID [32]byte
+		copy(wrapID[:], body[:32])
+		body = body[32:]
+		size, n := binary.Uvarint(body)
+		if n <= 0 {
+			return nil
+		}
+		body = body[n:]
+		if uint64(len(body)) < size {
+			return nil
+		}
+		rumor, err := codec.Decode(body[:size])
+		if err != nil {
+			return nil
+		}
+		body = body[size:]
+		out[hex.EncodeToString(wrapID[:])] = rumor
 	}
 	return out
+}
+
+// encodeOpenedCache writes the version-2 binary form in a stable order.
+func encodeOpenedCache(cache map[string]nostr.Event) []byte {
+	type entry struct {
+		wrapID [32]byte
+		blob   []byte
+	}
+	ids := make([]string, 0, len(cache))
+	for id := range cache {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	entries := make([]entry, 0, len(ids))
+	for _, id := range ids {
+		var wrapID [32]byte
+		if _, err := hex.Decode(wrapID[:], []byte(id)); err != nil {
+			continue
+		}
+		entries = append(entries, entry{wrapID: wrapID, blob: codec.Encode(cache[id])})
+	}
+	buf := make([]byte, 0, 1+len(entries)*96)
+	buf = append(buf, openedCacheVersion)
+	buf = binary.AppendUvarint(buf, uint64(len(entries)))
+	for _, e := range entries {
+		buf = append(buf, e.wrapID[:]...)
+		buf = binary.AppendUvarint(buf, uint64(len(e.blob)))
+		buf = append(buf, e.blob...)
+	}
+	return buf
 }
 
 // saveOpenedCache persists a scope's wrap→rumor map in a stable order.
@@ -2831,24 +2940,7 @@ func (s *Session) saveOpenedCache(ctx context.Context, sc planeScope, cache map[
 	if s.client.cfg.Store == nil || len(cache) == 0 {
 		return
 	}
-	ids := make([]string, 0, len(cache))
-	for id := range cache {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	blob := openedCacheBlob{Version: openedCacheVersion, Entries: make([]openedCacheEntry, 0, len(ids))}
-	for _, id := range ids {
-		raw, err := json.Marshal(cache[id])
-		if err != nil {
-			continue
-		}
-		blob.Entries = append(blob.Entries, openedCacheEntry{WrapID: id, Rumor: raw})
-	}
-	encoded, err := json.Marshal(blob)
-	if err != nil {
-		return
-	}
-	_ = s.client.cfg.Store.PutBlob(ctx, openedCacheKey(s.communityID, sc.address), encoded)
+	_ = s.client.cfg.Store.PutBlob(ctx, openedCacheKey(s.communityID, sc.address), encodeOpenedCache(cache))
 }
 
 // isFolded reports whether a wrap id has already been folded into state.

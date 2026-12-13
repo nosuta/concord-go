@@ -54,7 +54,7 @@ av/             separate Go module (github.com/nosuta/concord-go/av): headless
 ## Dependencies
 
 - **Nostr library is our own client-only fork.** All modules depend on
-  `github.com/nosuta/nostr` (a published tag, currently `v0.3.0`) with no
+  `github.com/nosuta/nostr` (a published tag, currently `v0.4.2`) with no
   `replace`; the module used to be `fiatjaf.com/nostr` and was renamed in
   `v0.2.0`, and `v0.3.0` removed the relay/server packages (`khatru`,
   `eventstore`, `schema`, `nip86`, `sdk`). The fork's checkout is the

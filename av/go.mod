@@ -8,7 +8,7 @@ require (
 	github.com/livekit/protocol v1.49.0
 	github.com/livekit/server-sdk-go/v2 v2.18.1
 	github.com/nosuta/concord-go v0.0.0-00010101000000-000000000000
-	github.com/nosuta/nostr v0.3.5
+	github.com/nosuta/nostr v0.4.2
 	github.com/pion/webrtc/v4 v4.2.15
 	golang.org/x/crypto v0.57.0
 )

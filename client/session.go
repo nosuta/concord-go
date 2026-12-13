@@ -2458,7 +2458,7 @@ func (s *Session) PurgeExpired(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	now := s.client.cfg.Now()
-	pruner, _ := s.client.cfg.Store.(store.Pruner)
+	pruner, _ := store.Unwrap(s.client.cfg.Store).(store.Pruner)
 	removed := 0
 	for _, sc := range scopes {
 		if sc.plane != community.PlaneChat {
@@ -2509,7 +2509,7 @@ func (s *Session) TrimChannelHistory(ctx context.Context, keep int) (int, error)
 		return 0, err
 	}
 	removed := 0
-	pruner, _ := s.client.cfg.Store.(store.Pruner)
+	pruner, _ := store.Unwrap(s.client.cfg.Store).(store.Pruner)
 	for _, sc := range scopes {
 		if sc.plane != community.PlaneChat {
 			continue

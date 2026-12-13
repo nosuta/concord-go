@@ -138,6 +138,31 @@ type RumorLookup interface {
 	RumorByID(ctx context.Context, scope Scope, id nostr.ID) (OpenedEvent, bool, error)
 }
 
+// Unwrapper is implemented by a store that wraps another one, such as the
+// non-closing view a frontend installs when it may rebuild the engine. A
+// capability lookup follows it, so a SQL fast path is not lost behind a
+// wrapper.
+type Unwrapper interface {
+	Unwrap() Store
+}
+
+// Unwrap returns the innermost store, following [Unwrapper] links. It stops at
+// a nil or self-referential link so a buggy wrapper cannot loop.
+func Unwrap(s Store) Store {
+	for i := 0; i < 8; i++ {
+		u, ok := s.(Unwrapper)
+		if !ok {
+			return s
+		}
+		next := u.Unwrap()
+		if next == nil || next == s {
+			return s
+		}
+		s = next
+	}
+	return s
+}
+
 // Store is the local persistence boundary. Every method is safe for
 // concurrent use and takes a context so callers can cancel long scans. Events
 // are keyed idempotently by (scope, event id): re-putting an event replaces

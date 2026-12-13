@@ -175,7 +175,7 @@ func (s *Session) findRumorByID(ctx context.Context, channelID [32]byte, id nost
 	// A store with a rumor-id index answers in one row read. Scanning the
 	// newest wraps of every retained scope instead allocated tens of MiB per
 	// quote lookup on the Web worker, whose heap never shrinks.
-	if lookup, ok := s.client.cfg.Store.(store.RumorLookup); ok {
+	if lookup, ok := store.Unwrap(s.client.cfg.Store).(store.RumorLookup); ok {
 		for _, sc := range scopes {
 			row, found, err := lookup.RumorByID(ctx, s.scope(sc.address), id)
 			if err != nil {

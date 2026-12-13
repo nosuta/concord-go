@@ -228,6 +228,99 @@ func TestSQLiteStorePurgesLegacyRowsAfterMigration(t *testing.T) {
 	}
 }
 
+func TestSQLiteStoreLooksUpRumorByID(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "rumor-index.db")
+	s, err := sqlitestore.Open(path)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	scope := store.Scope{Community: [32]byte{7}, Address: nostr.SecretKey{13}.Public()}
+	sk := nostr.SecretKey{13}
+	wrap := nostr.Event{Kind: nostr.KindGiftWrap, PubKey: sk.Public(), CreatedAt: 10, Content: "wrap", Tags: nostr.Tags{}}
+	if err := wrap.Sign(sk); err != nil {
+		t.Fatalf("sign wrap: %v", err)
+	}
+	rumor := nostr.Event{Kind: 1, PubKey: sk.Public(), CreatedAt: 10, Content: "hello", Tags: nostr.Tags{}}
+	if err := rumor.Sign(sk); err != nil {
+		t.Fatalf("sign rumor: %v", err)
+	}
+	if err := s.Put(ctx, store.Event{Scope: scope, Event: wrap}); err != nil {
+		t.Fatalf("put wrap: %v", err)
+	}
+	if err := s.PutRumors(ctx, store.Rumor{Scope: scope, ID: wrap.ID, Event: rumor}); err != nil {
+		t.Fatalf("put rumor: %v", err)
+	}
+	got, ok, err := s.RumorByID(ctx, scope, rumor.ID)
+	if err != nil || !ok {
+		t.Fatalf("RumorByID = %v, %v; want found", ok, err)
+	}
+	if !got.HasRumor || got.Rumor.Content != "hello" || got.Event.ID != wrap.ID {
+		t.Fatalf("RumorByID row = %#v", got)
+	}
+	if _, ok, err := s.RumorByID(ctx, scope, nostr.ID{99}); err != nil || ok {
+		t.Fatalf("missing RumorByID = %v, %v; want not found", ok, err)
+	}
+}
+
+func TestSQLiteStoreBackfillsRumorIDsOnMigration(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "legacy-rumor-index.db")
+	scope := store.Scope{Community: [32]byte{8}, Address: nostr.SecretKey{14}.Public()}
+	sk := nostr.SecretKey{14}
+	wrap := nostr.Event{Kind: nostr.KindGiftWrap, PubKey: sk.Public(), CreatedAt: 20, Content: "wrap", Tags: nostr.Tags{}}
+	if err := wrap.Sign(sk); err != nil {
+		t.Fatalf("sign wrap: %v", err)
+	}
+	rumor := nostr.Event{Kind: 1, PubKey: sk.Public(), CreatedAt: 20, Content: "cached", Tags: nostr.Tags{}}
+	if err := rumor.Sign(sk); err != nil {
+		t.Fatalf("sign rumor: %v", err)
+	}
+
+	// A v2 database has a rumor column but no rumor_id, so the index must be
+	// built from the cached rumor when it opens.
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatalf("open raw: %v", err)
+	}
+	for _, stmt := range []string{
+		`CREATE TABLE events (community BLOB NOT NULL, address BLOB NOT NULL, id BLOB NOT NULL,
+            kind INTEGER NOT NULL, pubkey BLOB NOT NULL, created_at INTEGER NOT NULL, event BLOB NOT NULL,
+            rumor BLOB, PRIMARY KEY (address, id)) WITHOUT ROWID`,
+		`CREATE TABLE cursors (community BLOB NOT NULL, address BLOB NOT NULL, cursor INTEGER NOT NULL,
+            PRIMARY KEY (community, address)) WITHOUT ROWID`,
+		`CREATE TABLE blobs (key TEXT PRIMARY KEY, value BLOB NOT NULL) WITHOUT ROWID`,
+		`PRAGMA user_version = 2`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("v2 schema: %v", err)
+		}
+	}
+	if _, err := db.Exec(
+		`INSERT INTO events (community, address, id, kind, pubkey, created_at, event, rumor) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		scope.Community[:], scope.Address[:], wrap.ID[:], int64(wrap.Kind), wrap.PubKey[:], int64(wrap.CreatedAt), wrap.String(), rumor.String(),
+	); err != nil {
+		t.Fatalf("legacy insert: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close raw: %v", err)
+	}
+
+	s, err := sqlitestore.Open(path)
+	if err != nil {
+		t.Fatalf("migrate open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	got, ok, err := s.RumorByID(ctx, scope, rumor.ID)
+	if err != nil || !ok {
+		t.Fatalf("backfilled RumorByID = %v, %v; want found", ok, err)
+	}
+	if got.Rumor.Content != "cached" {
+		t.Fatalf("backfilled rumor = %q, want cached", got.Rumor.Content)
+	}
+}
+
 func TestSQLiteStorePersistsAcrossReopen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "concord.db")
 	ctx := context.Background()

@@ -129,6 +129,15 @@ type Pruner interface {
 	PurgeExpired(ctx context.Context, scope Scope, now time.Time) (int, error)
 }
 
+// RumorLookup is the optional rumor-id index extension of [Store]. A store
+// that records the decrypted rumor's id alongside the wrap can resolve a
+// message directly instead of scanning the newest wraps of every retained chat
+// scope, which on the Web worker allocated tens of MiB per quote lookup.
+type RumorLookup interface {
+	// RumorByID returns the stored wrap and cached rumor for a rumor id.
+	RumorByID(ctx context.Context, scope Scope, id nostr.ID) (OpenedEvent, bool, error)
+}
+
 // Store is the local persistence boundary. Every method is safe for
 // concurrent use and takes a context so callers can cancel long scans. Events
 // are keyed idempotently by (scope, event id): re-putting an event replaces

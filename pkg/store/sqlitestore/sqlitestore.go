@@ -29,7 +29,10 @@ const schemaVersion = 3
 // element. The web (OPFS) driver compiles only the first statement of a
 // multi-statement Exec, so each CREATE must be issued separately or the later
 // tables (cursors, blobs) are silently skipped.
-var schemaStatements = []string{
+//
+// Tables are created before columns are migrated and indexes last: an index on
+// a column an older table does not have yet would fail.
+var schemaTables = []string{
 	`CREATE TABLE IF NOT EXISTS events (
     community  BLOB    NOT NULL,
     address    BLOB    NOT NULL,
@@ -39,11 +42,10 @@ var schemaStatements = []string{
     created_at INTEGER NOT NULL,
     event      BLOB    NOT NULL,
     rumor      BLOB,
+    rumor_id   BLOB,
     expires_at INTEGER,
     PRIMARY KEY (address, id)
 ) WITHOUT ROWID`,
-	`CREATE INDEX IF NOT EXISTS events_by_created ON events(address, created_at)`,
-	`CREATE INDEX IF NOT EXISTS events_by_community ON events(community, created_at)`,
 	`CREATE TABLE IF NOT EXISTS cursors (
     community BLOB    NOT NULL,
     address   BLOB    NOT NULL,
@@ -54,6 +56,12 @@ var schemaStatements = []string{
     key   TEXT PRIMARY KEY,
     value BLOB NOT NULL
 ) WITHOUT ROWID`,
+}
+
+var schemaIndexes = []string{
+	`CREATE INDEX IF NOT EXISTS events_by_created ON events(address, created_at)`,
+	`CREATE INDEX IF NOT EXISTS events_by_community ON events(community, created_at)`,
+	`CREATE INDEX IF NOT EXISTS events_by_rumor ON events(address, rumor_id)`,
 }
 
 // Store is a SQLite-backed store.Store. It is safe for concurrent use.
@@ -123,17 +131,29 @@ func (s *Store) migrate(ctx context.Context) error {
 	if version > schemaVersion {
 		return fmt.Errorf("sqlitestore: database schema v%d is newer than supported v%d", version, schemaVersion)
 	}
-	for i, statement := range schemaStatements {
+	for i, statement := range schemaTables {
 		if _, err := s.db.ExecContext(ctx, statement); err != nil {
 			return fmt.Errorf("sqlitestore: apply schema statement %d: %w", i, err)
 		}
 	}
 	// A database created before v2 has the events table without the cached
-	// rumor column, and one before v3 lacks expires_at; CREATE TABLE IF NOT
-	// EXISTS is a no-op on them, so add the columns explicitly. Old rows keep
-	// a NULL rumor and a NULL expires_at, both filled lazily.
-	if err := s.ensureEventsColumns(ctx); err != nil {
+	// rumor column, and one before v3 lacks expires_at and rumor_id; CREATE
+	// TABLE IF NOT EXISTS is a no-op on them, so add the columns explicitly.
+	// Old rows keep a NULL rumor and a NULL expires_at, both filled lazily; a
+	// pre-existing rumor is indexed once by backfillRumorIDs.
+	addedRumorID, err := s.ensureEventsColumns(ctx)
+	if err != nil {
 		return err
+	}
+	if addedRumorID {
+		if err := s.backfillRumorIDs(ctx); err != nil {
+			return err
+		}
+	}
+	for i, statement := range schemaIndexes {
+		if _, err := s.db.ExecContext(ctx, statement); err != nil {
+			return fmt.Errorf("sqlitestore: apply schema index %d: %w", i, err)
+		}
 	}
 	if _, err := s.db.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", schemaVersion)); err != nil {
 		return fmt.Errorf("sqlitestore: set user_version: %w", err)
@@ -143,13 +163,15 @@ func (s *Store) migrate(ctx context.Context) error {
 
 // ensureEventsColumns adds the columns introduced after v1 to an events table
 // created by an older version. Each ALTER is a no-op when the column exists.
-func (s *Store) ensureEventsColumns(ctx context.Context) error {
+// It reports whether rumor_id was just added, so the caller can index the
+// rumors already cached without one.
+func (s *Store) ensureEventsColumns(ctx context.Context) (addedRumorID bool, err error) {
 	rows, err := s.db.QueryContext(ctx, "PRAGMA table_info(events)")
 	if err != nil {
-		return fmt.Errorf("sqlitestore: table_info(events): %w", err)
+		return false, fmt.Errorf("sqlitestore: table_info(events): %w", err)
 	}
 	defer rows.Close()
-	hasRumor, hasExpires := false, false
+	hasRumor, hasExpires, hasRumorID := false, false, false
 	for rows.Next() {
 		var (
 			cid       int
@@ -160,29 +182,113 @@ func (s *Store) ensureEventsColumns(ctx context.Context) error {
 			pk        int
 		)
 		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
-			return fmt.Errorf("sqlitestore: scan table_info: %w", err)
+			return false, fmt.Errorf("sqlitestore: scan table_info: %w", err)
 		}
 		switch name {
 		case "rumor":
 			hasRumor = true
 		case "expires_at":
 			hasExpires = true
+		case "rumor_id":
+			hasRumorID = true
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return fmt.Errorf("sqlitestore: table_info rows: %w", err)
+		return false, fmt.Errorf("sqlitestore: table_info rows: %w", err)
 	}
 	if !hasRumor {
 		if _, err := s.db.ExecContext(ctx, "ALTER TABLE events ADD COLUMN rumor BLOB"); err != nil {
-			return fmt.Errorf("sqlitestore: add rumor column: %w", err)
+			return false, fmt.Errorf("sqlitestore: add rumor column: %w", err)
 		}
 	}
 	if !hasExpires {
 		if _, err := s.db.ExecContext(ctx, "ALTER TABLE events ADD COLUMN expires_at INTEGER"); err != nil {
-			return fmt.Errorf("sqlitestore: add expires_at column: %w", err)
+			return false, fmt.Errorf("sqlitestore: add expires_at column: %w", err)
 		}
 	}
-	return nil
+	if !hasRumorID {
+		if _, err := s.db.ExecContext(ctx, "ALTER TABLE events ADD COLUMN rumor_id BLOB"); err != nil {
+			return false, fmt.Errorf("sqlitestore: add rumor_id column: %w", err)
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
+// backfillRumorIDBatch bounds the rows indexed per statement during the
+// one-time rumor_id backfill.
+const backfillRumorIDBatch = 500
+
+// backfillRumorIDs indexes the rumors cached by an older schema. It decodes a
+// small batch at a time so opening an upgraded database never holds more than
+// a few hundred events in memory.
+func (s *Store) backfillRumorIDs(ctx context.Context) error {
+	for {
+		rows, err := s.db.QueryContext(ctx,
+			`SELECT community, address, id, rumor FROM events
+			  WHERE rumor IS NOT NULL AND rumor_id IS NULL
+			  LIMIT ?`, backfillRumorIDBatch)
+		if err != nil {
+			return fmt.Errorf("sqlitestore: scan rumor backfill: %w", err)
+		}
+		type backfill struct {
+			community, address, id, rumorID []byte
+		}
+		var batch []backfill
+		for rows.Next() {
+			var (
+				community []byte
+				address   []byte
+				id        []byte
+				raw       []byte
+			)
+			if err := rows.Scan(&community, &address, &id, &raw); err != nil {
+				rows.Close()
+				return fmt.Errorf("sqlitestore: scan rumor backfill row: %w", err)
+			}
+			evt, derr := decode(raw)
+			if derr != nil {
+				// A corrupt cached rumor is not worth failing the open; mark it
+				// with a zero id so the batch makes progress.
+				batch = append(batch, backfill{community: community, address: address, id: id, rumorID: make([]byte, 32)})
+				continue
+			}
+			rid := evt.ID
+			batch = append(batch, backfill{community: community, address: address, id: id, rumorID: rid[:]})
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return fmt.Errorf("sqlitestore: scan rumor backfill rows: %w", err)
+		}
+		rows.Close()
+		if len(batch) == 0 {
+			return nil
+		}
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("sqlitestore: begin rumor backfill: %w", err)
+		}
+		stmt, err := tx.PrepareContext(ctx,
+			`UPDATE events SET rumor_id = ? WHERE community = ? AND address = ? AND id = ?`)
+		if err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("sqlitestore: prepare rumor backfill: %w", err)
+		}
+		for _, b := range batch {
+			if _, err := stmt.ExecContext(ctx, b.rumorID, b.community, b.address, b.id); err != nil {
+				stmt.Close()
+				_ = tx.Rollback()
+				return fmt.Errorf("sqlitestore: backfill rumor id: %w", err)
+			}
+		}
+		stmt.Close()
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("sqlitestore: commit rumor backfill: %w", err)
+		}
+		if len(batch) < backfillRumorIDBatch {
+			return nil
+		}
+	}
 }
 
 func (s *Store) handle() (*sql.DB, error) {
@@ -486,6 +592,37 @@ func (s *Store) Get(ctx context.Context, scope store.Scope, id nostr.ID) (nostr.
 	return evt, true, nil
 }
 
+// RumorByID implements store.RumorLookup. The (address, rumor_id) index turns
+// a message lookup into one row read instead of a 300-row scan of every
+// retained chat scope.
+func (s *Store) RumorByID(ctx context.Context, scope store.Scope, id nostr.ID) (store.OpenedEvent, bool, error) {
+	db, err := s.handle()
+	if err != nil {
+		return store.OpenedEvent{}, false, err
+	}
+	var raw, rumorRaw []byte
+	err = db.QueryRowContext(ctx,
+		`SELECT event, rumor FROM events
+		  WHERE community = ? AND address = ? AND rumor_id = ? LIMIT 1`,
+		scope.Community[:], scope.Address[:], id[:],
+	).Scan(&raw, &rumorRaw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.OpenedEvent{}, false, nil
+	}
+	if err != nil {
+		return store.OpenedEvent{}, false, fmt.Errorf("sqlitestore: rumor by id: %w", err)
+	}
+	wrap, err := decode(raw)
+	if err != nil {
+		return store.OpenedEvent{}, false, err
+	}
+	rumor, err := decode(rumorRaw)
+	if err != nil {
+		return store.OpenedEvent{}, false, err
+	}
+	return store.OpenedEvent{Event: wrap, Rumor: rumor, HasRumor: true}, true, nil
+}
+
 // Delete removes one event.
 func (s *Store) Delete(ctx context.Context, scope store.Scope, id nostr.ID) error {
 	db, err := s.handle()
@@ -635,13 +772,17 @@ func (s *Store) PutRumors(ctx context.Context, rumors ...store.Rumor) error {
 	}
 	defer func() { _ = tx.Rollback() }()
 	stmt, err := tx.PrepareContext(ctx,
-		"UPDATE events SET rumor = ? WHERE community = ? AND address = ? AND id = ?")
+		"UPDATE events SET rumor = ?, rumor_id = ? WHERE community = ? AND address = ? AND id = ?")
 	if err != nil {
 		return fmt.Errorf("sqlitestore: prepare rumor: %w", err)
 	}
 	defer stmt.Close()
 	for _, r := range rumors {
-		if _, err := stmt.ExecContext(ctx, codec.Encode(r.Event), r.Scope.Community[:], r.Scope.Address[:], r.ID[:]); err != nil {
+		rumorID := r.Event.ID
+		if rumorID == (nostr.ID{}) {
+			rumorID = r.Event.GetID()
+		}
+		if _, err := stmt.ExecContext(ctx, codec.Encode(r.Event), rumorID[:], r.Scope.Community[:], r.Scope.Address[:], r.ID[:]); err != nil {
 			return fmt.Errorf("sqlitestore: put rumor %s: %w", r.ID.Hex(), err)
 		}
 	}

@@ -172,6 +172,21 @@ func (s *Session) findRumorByID(ctx context.Context, channelID [32]byte, id nost
 	if len(scopes) == 0 {
 		return nostr.Event{}, false, ErrUnknownChannel
 	}
+	// A store with a rumor-id index answers in one row read. Scanning the
+	// newest wraps of every retained scope instead allocated tens of MiB per
+	// quote lookup on the Web worker, whose heap never shrinks.
+	if lookup, ok := s.client.cfg.Store.(store.RumorLookup); ok {
+		for _, sc := range scopes {
+			row, found, err := lookup.RumorByID(ctx, s.scope(sc.address), id)
+			if err != nil {
+				return nostr.Event{}, false, err
+			}
+			if found && row.HasRumor {
+				return row.Rumor, true, nil
+			}
+		}
+		return nostr.Event{}, false, nil
+	}
 	for _, sc := range scopes {
 		rows, err := s.queryOpened(ctx, sc, store.Query{Limit: DefaultThreadScan, Descending: true})
 		if err != nil {

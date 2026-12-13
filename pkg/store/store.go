@@ -138,6 +138,18 @@ type RumorLookup interface {
 	RumorByID(ctx context.Context, scope Scope, id nostr.ID) (OpenedEvent, bool, error)
 }
 
+// BlobAt is the optional random-access extension of [Store]. A backend that can
+// read a byte range of a blob implements it so a large value (media) can be
+// streamed to its destination without materializing a second full copy. On the
+// Web worker a multi-MiB blob is exactly what raises the wasm high-water mark.
+type BlobAt interface {
+	// BlobSize returns the blob's length; found is false when the key is unset.
+	BlobSize(ctx context.Context, key string) (size int64, found bool, err error)
+	// ReadBlobAt copies up to len(p) bytes starting at off and returns the
+	// number copied. It returns io.EOF when the range reaches the end.
+	ReadBlobAt(ctx context.Context, key string, off int64, p []byte) (int, error)
+}
+
 // Unwrapper is implemented by a store that wraps another one, such as the
 // non-closing view a frontend installs when it may rebuild the engine. A
 // capability lookup follows it, so a SQL fast path is not lost behind a

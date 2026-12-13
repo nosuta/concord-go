@@ -94,7 +94,9 @@ func TestUploadMediaEncryptsAndAuthorizes(t *testing.T) {
 		t.Fatalf("hash = %q, want the plaintext sha256", ptr.Hash)
 	}
 	// The stored blob is the ciphertext and decrypts back to the plaintext.
-	got, err := community.DecryptMedia(fb.data, ptr.Key, ptr.Nonce, ptr.Hash)
+	// DecryptMedia overwrites its input, so hand it a copy and keep fb.data for
+	// the authorization-hash check below.
+	got, err := community.DecryptMedia(append([]byte(nil), fb.data...), ptr.Key, ptr.Nonce, ptr.Hash)
 	if err != nil || string(got) != string(plain) {
 		t.Fatalf("round trip = %q, %v", got, err)
 	}

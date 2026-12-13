@@ -10,6 +10,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"time"
@@ -928,6 +929,53 @@ func (s *Store) Blob(ctx context.Context, key string) ([]byte, bool, error) {
 		return nil, false, fmt.Errorf("sqlitestore: blob: %w", err)
 	}
 	return value, true, nil
+}
+
+// BlobSize implements store.BlobAt. It reads only the length, not the value.
+func (s *Store) BlobSize(ctx context.Context, key string) (int64, bool, error) {
+	db, err := s.handle()
+	if err != nil {
+		return 0, false, err
+	}
+	var size int64
+	err = db.QueryRowContext(ctx, "SELECT length(value) FROM blobs WHERE key = ?", key).Scan(&size)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, fmt.Errorf("sqlitestore: blob size: %w", err)
+	}
+	return size, true, nil
+}
+
+// ReadBlobAt implements store.BlobAt with SQLite's substr(), so a media blob
+// can be streamed to a Web Blob in bounded chunks instead of loading the whole
+// value: on the worker the full copy is what raises the wasm high-water mark.
+func (s *Store) ReadBlobAt(ctx context.Context, key string, off int64, p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	db, err := s.handle()
+	if err != nil {
+		return 0, err
+	}
+	// SQLite's substr(X, Y, Z) is 1-based and counts bytes for a BLOB.
+	var chunk []byte
+	err = db.QueryRowContext(ctx,
+		"SELECT substr(value, ?, ?) FROM blobs WHERE key = ?",
+		off+1, len(p), key,
+	).Scan(&chunk)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, io.EOF
+	}
+	if err != nil {
+		return 0, fmt.Errorf("sqlitestore: read blob at: %w", err)
+	}
+	n := copy(p, chunk)
+	if n < len(p) {
+		return n, io.EOF
+	}
+	return n, nil
 }
 
 // blobReadChunk bounds how many keys one Blobs query binds at once, staying

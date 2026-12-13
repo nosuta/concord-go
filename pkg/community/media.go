@@ -32,6 +32,10 @@ const mediaNonceLen = 16
 //
 // Decryption accepts any nonce length, not just mediaNonceLen: blobs uploaded
 // by earlier builds of this app carry a 12-byte nonce and must keep opening.
+//
+// The plaintext is decrypted in place: blob is overwritten and must not be used
+// afterwards. This keeps one media-sized buffer instead of two, which matters
+// on the Web worker, whose wasm memory never shrinks.
 func DecryptMedia(blob []byte, key, nonce, hash string) ([]byte, error) {
 	rawKey, err := decodeMediaBytes(key)
 	if err != nil || len(rawKey) != 32 {
@@ -49,11 +53,18 @@ func DecryptMedia(blob []byte, key, nonce, hash string) ([]byte, error) {
 	if err != nil {
 		return nil, ErrMediaDecrypt
 	}
-	plain, err := gcm.Open(nil, rawNonce, blob, nil)
+	// Some uploaders hash the stored ciphertext instead of the plaintext. The
+	// decrypt below reuses the blob's storage, so record that answer first.
+	ciphertextMatches := hash != "" && MediaHashMatches(hash, blob)
+	// Decrypt in place: gcm.Open may reuse the ciphertext's storage when dst is
+	// ciphertext[:0]. A second full-size buffer would double the Web worker's
+	// media peak, and its wasm heap never shrinks. The caller must not read
+	// blob after this returns.
+	plain, err := gcm.Open(blob[:0], rawNonce, blob, nil)
 	if err != nil {
 		return nil, ErrMediaDecrypt
 	}
-	if !MediaHashMatches(hash, plain) && !MediaHashMatches(hash, blob) {
+	if !MediaHashMatches(hash, plain) && !ciphertextMatches {
 		return nil, ErrMediaDecrypt
 	}
 	return plain, nil
@@ -88,10 +99,16 @@ func EncryptMedia(plain []byte) (blob []byte, key, nonce, hash string, err error
 // MediaHashMatches checks a hex or base64url SHA-256 hash against blob. An
 // empty expected hash is accepted (nothing to verify).
 func MediaHashMatches(expected string, blob []byte) bool {
+	return MediaDigestMatches(expected, sha256.Sum256(blob))
+}
+
+// MediaDigestMatches checks an expected hash against a SHA-256 already computed
+// by a streaming caller, so a download does not have to be buffered just to
+// verify it.
+func MediaDigestMatches(expected string, sum [32]byte) bool {
 	if expected == "" {
 		return true
 	}
-	sum := sha256.Sum256(blob)
 	if strings.EqualFold(hex.EncodeToString(sum[:]), expected) {
 		return true
 	}

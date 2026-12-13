@@ -1,8 +1,11 @@
 package sqlitestore_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"errors"
+	"io"
 	"path/filepath"
 	"testing"
 	"time"
@@ -318,6 +321,52 @@ func TestSQLiteStoreBackfillsRumorIDsOnMigration(t *testing.T) {
 	}
 	if got.Rumor.Content != "cached" {
 		t.Fatalf("backfilled rumor = %q, want cached", got.Rumor.Content)
+	}
+}
+
+func TestSQLiteStoreReadsBlobRanges(t *testing.T) {
+	ctx := context.Background()
+	s, err := sqlitestore.Open(filepath.Join(t.TempDir(), "blob-range.db"))
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	data := make([]byte, 10000)
+	for i := range data {
+		data[i] = byte(i % 251)
+	}
+	const key = "concord/media/range"
+	if err := s.PutBlob(ctx, key, data); err != nil {
+		t.Fatalf("put blob: %v", err)
+	}
+	size, found, err := s.BlobSize(ctx, key)
+	if err != nil || !found || size != int64(len(data)) {
+		t.Fatalf("BlobSize = %d, %v, %v; want %d, true", size, found, err, len(data))
+	}
+
+	var got []byte
+	buf := make([]byte, 3333)
+	for off := int64(0); ; {
+		n, readErr := s.ReadBlobAt(ctx, key, off, buf)
+		got = append(got, buf[:n]...)
+		off += int64(n)
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			t.Fatalf("ReadBlobAt: %v", readErr)
+		}
+	}
+	if !bytes.Equal(got, data) {
+		t.Fatalf("range read returned %d bytes that differ from the blob", len(got))
+	}
+
+	if _, found, err := s.BlobSize(ctx, "missing"); err != nil || found {
+		t.Fatalf("missing BlobSize = %v, %v; want not found", found, err)
+	}
+	if n, err := s.ReadBlobAt(ctx, "missing", 0, buf); !errors.Is(err, io.EOF) || n != 0 {
+		t.Fatalf("missing ReadBlobAt = %d, %v; want 0, EOF", n, err)
 	}
 }
 

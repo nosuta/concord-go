@@ -36,7 +36,9 @@ func TestDecryptMedia(t *testing.T) {
 		}
 		blob := gcm.Seal(nil, nonce, plain, nil)
 
-		got, err := DecryptMedia(blob, hex.EncodeToString(key), hex.EncodeToString(nonce), hash)
+		// DecryptMedia overwrites its input, so every call gets a copy.
+		fresh := func() []byte { return append([]byte(nil), blob...) }
+		got, err := DecryptMedia(fresh(), hex.EncodeToString(key), hex.EncodeToString(nonce), hash)
 		if err != nil {
 			t.Fatalf("nonce %d: %v", nonceSize, err)
 		}
@@ -44,11 +46,17 @@ func TestDecryptMedia(t *testing.T) {
 			t.Fatalf("nonce %d: plaintext mismatch", nonceSize)
 		}
 
+		// A client that hashes the ciphertext still verifies.
+		cipherSum := sha256.Sum256(blob)
+		if _, err := DecryptMedia(fresh(), hex.EncodeToString(key), hex.EncodeToString(nonce), hex.EncodeToString(cipherSum[:])); err != nil {
+			t.Fatalf("nonce %d: ciphertext hash rejected: %v", nonceSize, err)
+		}
+
 		// A hash mismatch (and a bogus key) must fail closed.
-		if _, err := DecryptMedia(blob, hex.EncodeToString(key), hex.EncodeToString(nonce), "00"); err == nil {
+		if _, err := DecryptMedia(fresh(), hex.EncodeToString(key), hex.EncodeToString(nonce), "00"); err == nil {
 			t.Fatalf("nonce %d: hash mismatch accepted", nonceSize)
 		}
-		if _, err := DecryptMedia(blob, hex.EncodeToString(make([]byte, 32)), hex.EncodeToString(nonce), hash); err == nil {
+		if _, err := DecryptMedia(fresh(), hex.EncodeToString(make([]byte, 32)), hex.EncodeToString(nonce), hash); err == nil {
 			t.Fatalf("nonce %d: wrong key accepted", nonceSize)
 		}
 	}

@@ -137,6 +137,11 @@ type Session struct {
 	// entirely when the channel's newest stored wrap has not changed.
 	latestPersist       map[[32]byte]latestWatermark
 	latestPersistLoaded bool
+	// frontiers is the persisted proof that the relays hold chat wraps older
+	// than a cursor (per channel), so a page the store can serve but whose end
+	// is the store's trimmed tail answers "more" without a relay probe.
+	frontiers       map[[32]byte]historyFrontier
+	frontiersLoaded bool
 	// threadIndex aggregates each thread root's replies (threadAggregate) so the
 	// timeline's grouped rows are a map lookup; threadBuilt records which
 	// channels have been primed from the store. Both are updated at ingest.
@@ -2271,10 +2276,12 @@ func (s *Session) sync(ctx context.Context, includeChat bool) (SyncResult, error
 		// CORD-08 §3: purge expired chat ciphertext from the local store.
 		if _, err := s.PurgeExpired(ctx); err != nil {
 			runErr = err
-		} else if _, err := s.TrimChannelHistory(ctx, DefaultChannelHistoryPage); err != nil {
+		} else if _, err := s.TrimChannelHistory(ctx, DefaultChannelHistoryRetention); err != nil {
 			// The store is a newest-N cache, not a full mirror (CACHE_TODO.md
 			// Phase 2): drop the oldest chat wraps beyond the tail so disk stays
-			// bounded. Older history stays reachable through BackfillChannelBefore.
+			// bounded. The tail is deep enough that a session's scroll-back is a
+			// store read; older history stays reachable through
+			// BackfillChannelBefore.
 			runErr = err
 		} else if err := s.adoptPublicChannels(); err != nil {
 			runErr = err
@@ -2524,13 +2531,13 @@ func (s *Session) PurgeExpired(ctx context.Context) (int, error) {
 // channel so each scope keeps only its newest keep messages (CACHE_TODO.md
 // Phase 2). The store is a newest-N cache rather than a full history mirror;
 // older messages stay reachable through BackfillChannelBefore. A keep below 1
-// uses DefaultChannelHistoryPage. It returns the number removed.
+// uses DefaultChannelHistoryRetention. It returns the number removed.
 func (s *Session) TrimChannelHistory(ctx context.Context, keep int) (int, error) {
 	if s.client.cfg.Store == nil {
 		return 0, ErrNoStore
 	}
 	if keep < 1 {
-		keep = DefaultChannelHistoryPage
+		keep = DefaultChannelHistoryRetention
 	}
 	scopes, err := s.scopes()
 	if err != nil {

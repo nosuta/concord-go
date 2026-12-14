@@ -408,7 +408,10 @@ func TestBackfillChannelBeforeFetchesOlder(t *testing.T) {
 	texts := []string{"one", "two", "three", "four", "five"}
 	wraps := make([]nostr.Event, 0, len(texts))
 	for i, text := range texts {
-		wrap, err := session.SendMessage(ctx, channelID, text, wire.Millis(1_700_000_000_000+int64(i)))
+		// One second apart: a wrap's created_at mirrors its rumor's second, so
+		// same-second wraps would let the fake pool's order decide the page.
+		at := wire.Millis(1_700_000_000_000 + int64(i)*1000)
+		wrap, err := session.SendMessage(ctx, channelID, text, at)
 		if err != nil {
 			t.Fatalf("send %q: %v", text, err)
 		}
@@ -435,10 +438,15 @@ func TestBackfillChannelBeforeFetchesOlder(t *testing.T) {
 		t.Fatalf("store page = %d messages, more=%v; want 1, false", len(page), more)
 	}
 
-	// Backfill older than the newest message, then page again.
+	// Backfill older than the newest message, then page again. Two messages were
+	// requested, so three wraps is a full probe page: the relays hold more.
 	cursor := HistoryCursor{At: page[0].At, ID: page[0].ID}
-	if err := session.BackfillChannelBefore(ctx, channelID, cursor, 2); err != nil {
+	moreOnRelays, err := session.BackfillChannelBefore(ctx, channelID, cursor, 2)
+	if err != nil {
 		t.Fatalf("backfill: %v", err)
+	}
+	if !moreOnRelays {
+		t.Fatal("backfill more = false; want true (three wraps older than the cursor)")
 	}
 	older, more, err := session.HistoryBefore(ctx, channelID, cursor, 2)
 	if err != nil {
@@ -449,6 +457,175 @@ func TestBackfillChannelBeforeFetchesOlder(t *testing.T) {
 	}
 	if older[0].Content != "three" || older[1].Content != "four" {
 		t.Fatalf("older page = %q, %q; want three, four", older[0].Content, older[1].Content)
+	}
+}
+
+// TestBackfillChannelBeforeStopsAtProbePage covers the paging contract that lets
+// the GUI keep "load older" alive past the store's trimmed tail: one page plus
+// one wrap is fetched, the fetch ends there (a reader waits on it), and the more
+// flag says whether the relays still hold wraps below the cursor.
+func TestBackfillChannelBeforeStopsAtProbePage(t *testing.T) {
+	pool := newFakePool()
+	mem := store.NewMemStore()
+	t.Cleanup(func() { _ = mem.Close() })
+	c, err := New(Config{Pool: pool, Store: mem})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	owner, err := c.AddAccount(nostr.SecretKey{82})
+	if err != nil {
+		t.Fatalf("add account: %v", err)
+	}
+	channelID := [32]byte{11}
+	session, err := c.CreateCommunity(owner, CommunityOptions{Channels: []community.Channel{{ID: channelID}}})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	ctx := context.Background()
+	texts := []string{"one", "two", "three", "four", "five", "six"}
+	wraps := make([]nostr.Event, 0, len(texts))
+	for i, text := range texts {
+		// Distinct seconds: a wrap's created_at mirrors its rumor's second, and
+		// the fake pool orders by it, so same-second wraps would make the page
+		// boundary depend on insertion order.
+		at := wire.Millis(1_700_000_000_000 + int64(i)*1000)
+		wrap, err := session.SendMessage(ctx, channelID, text, at)
+		if err != nil {
+			t.Fatalf("send %q: %v", text, err)
+		}
+		wraps = append(wraps, wrap)
+	}
+	// Emulate the trimmed store: only the newest message survives locally, so
+	// every page below it must come from relays.
+	sc, ok := session.chatScopeFor(channelID)
+	if !ok {
+		t.Fatal("no chat scope for channel")
+	}
+	for _, wrap := range wraps[:len(wraps)-1] {
+		if err := mem.Delete(ctx, session.scope(sc.address), wrap.ID); err != nil {
+			t.Fatalf("delete %s: %v", wrap.ID.Hex(), err)
+		}
+	}
+	tail, _, err := session.HistoryBefore(ctx, channelID, HistoryCursor{}, 1)
+	if err != nil {
+		t.Fatalf("tail page: %v", err)
+	}
+	if len(tail) != 1 || tail[0].Content != "six" {
+		t.Fatalf("tail page = %#v, want six", tail)
+	}
+
+	// limit 2 needs three wraps (page + probe), and exactly three of the five
+	// older wraps are newer than the one left over: the fetch must stop there.
+	cursor := HistoryCursor{At: tail[0].At, ID: tail[0].ID}
+	more, err := session.BackfillChannelBefore(ctx, channelID, cursor, 2)
+	if err != nil {
+		t.Fatalf("backfill 1: %v", err)
+	}
+	if !more {
+		t.Fatal("backfill 1 more = false; want true (five wraps are older)")
+	}
+	stored, err := mem.Query(ctx, session.scope(sc.address), store.Query{})
+	if err != nil {
+		t.Fatalf("query: %v", err)
+	}
+	if len(stored) != 4 {
+		t.Fatalf("store holds %d wraps after one page, want 4 (tail + page + probe)", len(stored))
+	}
+
+	// Another page below those three still fills the probe page.
+	page, _, err := session.HistoryBefore(ctx, channelID, cursor, 2)
+	if err != nil {
+		t.Fatalf("page 2: %v", err)
+	}
+	if len(page) != 2 {
+		t.Fatalf("page 2 = %#v, want two messages", page)
+	}
+	cursor = HistoryCursor{At: page[0].At, ID: page[0].ID}
+	more, err = session.BackfillChannelBefore(ctx, channelID, cursor, 2)
+	if err != nil {
+		t.Fatalf("backfill 2: %v", err)
+	}
+	if !more {
+		t.Fatal("backfill 2 more = false; want true (three wraps are older)")
+	}
+
+	// The next page reaches the bottom of the history: a short probe page is the
+	// only sound "no more" signal, and the GUI keeps the affordance until then.
+	page, _, err = session.HistoryBefore(ctx, channelID, cursor, 2)
+	if err != nil {
+		t.Fatalf("page 3: %v", err)
+	}
+	if len(page) != 2 {
+		t.Fatalf("page 3 = %#v, want two messages", page)
+	}
+	cursor = HistoryCursor{At: page[0].At, ID: page[0].ID}
+	more, err = session.BackfillChannelBefore(ctx, channelID, cursor, 2)
+	if err != nil {
+		t.Fatalf("backfill 3: %v", err)
+	}
+	if more {
+		t.Fatal("backfill 3 more = true; want false (one wrap is older, a short page)")
+	}
+}
+
+// TestTrimChannelHistoryDefaultsToRetention covers the store's default tail
+// depth: a channel the reader has paged back through stays local, so the next
+// visit is a store read rather than a relay round-trip. Trimming to one page
+// (the sync's newest window) is what used to evict that history.
+func TestTrimChannelHistoryDefaultsToRetention(t *testing.T) {
+	pool := newFakePool()
+	mem := store.NewMemStore()
+	t.Cleanup(func() { _ = mem.Close() })
+	c, err := New(Config{Pool: pool, Store: mem})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	owner, err := c.AddAccount(nostr.SecretKey{93})
+	if err != nil {
+		t.Fatalf("add account: %v", err)
+	}
+	channelID := [32]byte{12}
+	session, err := c.CreateCommunity(owner, CommunityOptions{Channels: []community.Channel{{ID: channelID}}})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	sc, ok := session.chatScopeFor(channelID)
+	if !ok {
+		t.Fatal("no chat scope for channel")
+	}
+	scope := session.scope(sc.address)
+	ctx := context.Background()
+	// Three times the old one-page tail, in distinct seconds so the trim's
+	// boundary-second rule does not blur the count.
+	wraps := DefaultChannelHistoryPage * 3
+	for i := 0; i < wraps; i++ {
+		var id nostr.ID
+		id[0], id[1], id[2] = 0xDD, byte(i>>8), byte(i)
+		if err := mem.Put(ctx, store.Event{Scope: scope, Event: nostr.Event{
+			ID:        id,
+			Kind:      nostr.Kind(1059),
+			CreatedAt: nostr.Timestamp(1_699_000_000 + i),
+			Content:   "wrap",
+		}}); err != nil {
+			t.Fatalf("put wrap %d: %v", i, err)
+		}
+	}
+
+	removed, err := session.TrimChannelHistory(ctx, 0)
+	if err != nil {
+		t.Fatalf("trim (default): %v", err)
+	}
+	if removed != 0 {
+		t.Fatalf("default trim removed %d wraps, want 0 (all inside the retention)", removed)
+	}
+	// The same tail trimmed to one page drops everything below it, which is the
+	// behaviour the default no longer has.
+	removed, err = session.TrimChannelHistory(ctx, DefaultChannelHistoryPage)
+	if err != nil {
+		t.Fatalf("trim (one page): %v", err)
+	}
+	if want := wraps - DefaultChannelHistoryPage; removed != want {
+		t.Fatalf("one-page trim removed %d wraps, want %d", removed, want)
 	}
 }
 

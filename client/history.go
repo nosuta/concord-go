@@ -23,10 +23,20 @@ func truncDiag(s string) string {
 }
 
 // DefaultChannelHistoryPage is the newest chat messages an initial History page
-// returns and the tail L2 retains per channel. It is the single source of truth
-// for the "newest N" policy the reader defaults and the tail-trim passes share
-// (CACHE_TODO.md). Older messages stay reachable through BackfillChannelBefore.
+// returns. It is the single source of truth for the reader's page size, so the
+// GUI's "load older" unit and this default stay in step. Older messages stay
+// reachable through BackfillChannelBefore.
 const DefaultChannelHistoryPage = 200
+
+// DefaultChannelHistoryRetention is how many of a channel's newest chat wraps
+// the store keeps. The store is a cache, not a full mirror, but a deep local
+// tail is exactly what makes scrolling back a store read instead of a relay
+// round-trip: one page of retention would send every older scroll to the
+// network. It is deliberately much larger than DefaultChannelHistoryPage and
+// matches the GUI's loaded-window bound, so history this session already walked
+// is still local next time; disk stays bounded per channel and a trim only
+// removes wraps beyond the tail (CACHE_TODO.md).
+const DefaultChannelHistoryRetention = 2000
 
 // historyReadWindow and historyReadWindowMax bound the store read behind one
 // history page. A chat scope also holds the channel's thread replies, reactions,
@@ -689,65 +699,161 @@ func (s *Session) HistoryFrom(ctx context.Context, channelID [32]byte, from Hist
 	return out, len(out) > 0, nil
 }
 
+// backfillEoseWait bounds how long one relay may stay silent on a backfill page
+// before it is treated as done. The pool waits for every relay's EOSE, and a
+// single quiet relay would otherwise hold the whole page for the subscription
+// default (7s) — the reader is waiting on it. A relay that has nothing older
+// than the cursor normally answers immediately.
+const backfillEoseWait = 3 * time.Second
+
 // BackfillChannelBefore fetches one page of chat wraps older than the cursor
 // from relays, opens and stores them, so "load older messages" can reach
 // history that was never synced. SyncChannel only pulls the newest page and
 // HistoryBefore reads the store, so without this a fresh session's older
-// history is unreachable. One wrap beyond limit is requested so the caller can
-// tell more remain (HistoryBefore's more flag). A zero cursor is a no-op.
+// history is unreachable. A zero cursor is a no-op.
+//
+// It reports whether the relays hold even older wraps: the page plus one extra
+// is what proves it, so a full probe page returns true. That flag is what keeps
+// a "load older" affordance alive after the local store's trimmed tail is
+// exhausted — HistoryBefore's own more only knows about the store, so a caller
+// must OR the two. Filling the probe page also ends the fetch: waiting for the
+// remaining relays cannot change the answer, and the reader is blocked on this
+// call.
 //
 // The fetch is bounded and only runs for a paged (older) request, so a scroll
 // costs one relay round-trip plus a page of decryptions rather than a full
 // history re-download (GUI-27). The scope is the channel's current epoch: after
 // a CORD-06 rekey the previous epoch's wraps are not reachable here.
-func (s *Session) BackfillChannelBefore(ctx context.Context, channelID [32]byte, before HistoryCursor, limit int) error {
+func (s *Session) BackfillChannelBefore(ctx context.Context, channelID [32]byte, before HistoryCursor, limit int) (bool, error) {
 	if s.client.cfg.Store == nil {
-		return ErrNoStore
+		return false, ErrNoStore
 	}
 	if s.client.cfg.Pool == nil {
-		return ErrNoPool
+		return false, ErrNoPool
 	}
 	if before.isZero() {
-		return nil
+		return false, nil
 	}
 	scopes := s.chatScopesFor(channelID)
 	if len(scopes) == 0 {
-		return ErrUnknownChannel
+		return false, ErrUnknownChannel
 	}
 	if limit < 1 {
 		limit = DefaultChannelHistoryPage
 	}
+	// The page plus one wrap: a full probe page is proof that older wraps exist.
+	// The relay is asked for one more than that because its page is bounded by
+	// created_at alone and its newest wrap can be the cursor's own, which is not
+	// older history.
+	need := limit + 1
+	fetchLimit := need + 1
+	// Wraps can repeat across relays (and across retained epochs' filters), so
+	// count each wrap once; duplicates must not make a short page look full.
+	seen := make(map[nostr.ID]struct{}, fetchLimit)
 	// Fetch from every retained epoch, newest scope first. The current scope
 	// usually has nothing older than the cursor, so this is what lets "load
 	// older messages" cross a CORD-06 rekey into the previous epoch.
 	for _, sc := range scopes {
 		if err := ctx.Err(); err != nil {
-			return err
+			return false, err
 		}
 		filter := filterFor(sc)
 		// A wrap's created_at mirrors the inner rumor's second, so the cursor's
 		// second is a sound upper bound; the exact millisecond boundary is
 		// applied again by HistoryBefore after decryption.
 		filter.Until = nostr.Timestamp(before.At / 1000)
-		filter.Limit = limit + 1
-		for relayEvent := range s.client.cfg.Pool.FetchMany(ctx, s.relays, filter, nostr.SubscriptionOptions{}) {
+		filter.Limit = fetchLimit
+		// Cancel the fetch once the probe page is full: the remaining relays
+		// have nothing the reader needs this pass.
+		fetchCtx, cancel := context.WithCancel(ctx)
+		got := 0
+		for relayEvent := range s.client.cfg.Pool.FetchMany(fetchCtx, s.relays, filter, nostr.SubscriptionOptions{
+			MaxWaitForEOSE: backfillEoseWait,
+		}) {
 			if err := ctx.Err(); err != nil {
-				return err
+				cancel()
+				return false, err
 			}
 			evt := relayEvent.Event
 			if !s.acceptChatWrap(sc, evt) {
 				continue
 			}
-			opened, err := stream.OpenEvent(evt, sc.keys)
-			if err != nil {
+			if _, dup := seen[evt.ID]; dup {
 				continue
 			}
-			if err := s.ApplyOpened(ctx, community.PlaneChat, channelID, opened); err != nil {
-				s.emitError("chat", err)
+			seen[evt.ID] = struct{}{}
+			// The probe counts WRAPS, not messages: a wrap this device cannot open
+			// (an older channel key, a rotated epoch) still proves the relays hold
+			// history below the cursor, and treating it as exhaustion is what
+			// permanently hides older messages. The cursor's own wrap is the one
+			// exception — it shares the cursor's second and is already stored.
+			isCursor := false
+			if opened, err := stream.OpenEvent(evt, sc.keys); err == nil {
+				isCursor = opened.Rumor.ID == before.ID
+				if err := s.ApplyOpened(ctx, community.PlaneChat, channelID, opened); err != nil {
+					s.emitError("chat", err)
+				}
+			}
+			if isCursor {
+				continue
+			}
+			got++
+			if got >= need {
+				cancel()
+				break
 			}
 		}
+		cancel()
+		if got >= need {
+			// Record the proof so a read at this boundary (a prefetched page the
+			// reader is about to consume) can answer without another probe.
+			s.noteHistoryFrontier(ctx, channelID, before)
+			return true, nil
+		}
 	}
-	return nil
+	return false, nil
+}
+
+// historyPageProbeTimeout bounds the one relay probe HistoryPage may run, so a
+// slow relay cannot hold a scroll page past the frontend's own read timeout.
+const historyPageProbeTimeout = 10 * time.Second
+
+// HistoryPage returns up to limit stored messages older than the cursor plus
+// whether older messages remain, touching the network only when the store cannot
+// answer both.
+//
+// The store read comes first: a full page with older rows still behind it is a
+// cache hit. When the page ended at the store's trimmed tail, the store's own
+// more flag cannot tell "the relays have nothing older" from "this device has
+// nothing older", so answering needs a probe — unless an earlier probe recorded
+// a history frontier at or below the cursor: that proof plus the stored page
+// settles it, which is what makes a prefetched page free on the read that
+// consumes it.
+//
+// An empty page is never answered from a frontier: only a probe can fetch the
+// wraps, so a read that has nothing stored always probes.
+func (s *Session) HistoryPage(ctx context.Context, channelID [32]byte, before HistoryCursor, limit int) ([]HistoryMessage, bool, error) {
+	messages, more, err := s.HistoryBefore(ctx, channelID, before, limit)
+	if err != nil || more || limit < 1 {
+		return messages, more, err
+	}
+	if len(messages) > 0 {
+		if f, ok := s.historyFrontier(ctx, channelID); ok && f.covers(before) {
+			return messages, true, nil
+		}
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, historyPageProbeTimeout)
+	defer cancel()
+	relayMore, backfillErr := s.BackfillChannelBefore(probeCtx, channelID, before, limit)
+	if backfillErr != nil {
+		// Older history is best-effort: the stored page is still an answer.
+		return messages, more, nil
+	}
+	messages, more, err = s.HistoryBefore(ctx, channelID, before, limit)
+	if err != nil {
+		return nil, false, err
+	}
+	return messages, more || relayMore, nil
 }
 
 // acceptChatWrap applies the chat scope's author and id checks before a

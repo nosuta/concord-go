@@ -157,7 +157,11 @@ type Session struct {
 	reactionBuilt    map[[32]byte]bool
 	reactionIDs      map[nostr.ID]reactionRef
 	deletedReactions map[nostr.ID]struct{}
-	cancel           context.CancelFunc
+	// deletedMessages holds NIP-09 message deletes folded this session as
+	// (target rumor id, delete author) pairs, so a foreign delete cannot hide
+	// another author's message and a live rebuild keeps the tombstone.
+	deletedMessages map[deleteRef]struct{}
+	cancel          context.CancelFunc
 	// runWake nudges a running Run loop to recompute its plane subscriptions
 	// after a Channel is adopted mid-flight (a public channel is learned from
 	// the Control Plane only after Run has started, and its Chat Plane carries
@@ -218,6 +222,7 @@ func newSession(c *Client, account nostr.PubKey, access community.Access, relays
 		reactionIndex:    map[nostr.ID]map[string]*reactionTally{},
 		reactionBuilt:    map[[32]byte]bool{},
 		reactionIDs:      map[nostr.ID]reactionRef{},
+		deletedMessages:  map[deleteRef]struct{}{},
 		runWake:          make(chan struct{}, 1),
 		runPlaneEnd:      make(chan struct{}, 1),
 		liveSince:        c.Now(),
@@ -1262,6 +1267,7 @@ func (s *Session) applyChatLocked(channelID [32]byte, rumor nostr.Event) {
 	}
 	if rumor.Kind == DefaultDeleteKind {
 		s.applyReactionDeleteLocked(channelID, rumor)
+		s.applyMessageDeleteLocked(channelID, rumor)
 		return
 	}
 	// A typing indicator rides the Chat Plane in an ephemeral wrap. It is not a

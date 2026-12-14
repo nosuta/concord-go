@@ -19,7 +19,8 @@ const DefaultReactionKind nostr.Kind = 7
 
 // DefaultDeleteKind is the Chat Plane rumor kind for NIP-09 deletes (5). A
 // reaction is retracted by publishing a delete naming the reaction's own rumor
-// id with a `k` tag of "7". Message deletes are not implemented yet.
+// id with a `k` tag of "7"; a message delete names the message id with the
+// message's kind (9 or 1111) instead.
 const DefaultDeleteKind nostr.Kind = 5
 
 // Reaction is one emoji tally for a target message.

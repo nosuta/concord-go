@@ -324,12 +324,21 @@ func (s *Session) scanThreadReplies(ctx context.Context, channelID [32]byte, roo
 		if err != nil {
 			return nil, err
 		}
+		deletes := s.deleteFilter()
+		for _, row := range rows {
+			if row.HasRumor {
+				noteMessageDelete(deletes, row.Rumor)
+			}
+		}
 		for _, row := range rows {
 			if !row.HasRumor {
 				continue
 			}
 			rumor := row.Rumor
 			if rumor.Kind != DefaultThreadKind || expired(rumor, now) {
+				continue
+			}
+			if messageDeleted(deletes, rumor.ID, rumor.PubKey) {
 				continue
 			}
 			tag := rumor.Tags.Find("E")
@@ -422,12 +431,24 @@ func (s *Session) buildThreadIndexLocked(ctx context.Context, channelID [32]byte
 		if err != nil {
 			return err
 		}
+		deletes := make(map[deleteRef]struct{}, len(s.deletedMessages))
+		for ref := range s.deletedMessages {
+			deletes[ref] = struct{}{}
+		}
+		for _, row := range rows {
+			if row.HasRumor {
+				noteMessageDelete(deletes, row.Rumor)
+			}
+		}
 		for _, row := range rows {
 			if !row.HasRumor {
 				continue
 			}
 			rumor := row.Rumor
 			if rumor.Kind != DefaultThreadKind || expired(rumor, now) {
+				continue
+			}
+			if messageDeleted(deletes, rumor.ID, rumor.PubKey) {
 				continue
 			}
 			s.noteThreadReplyLocked(channelID, rumor)

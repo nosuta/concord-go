@@ -405,11 +405,15 @@ func (DirectiveEvent) isEvent() {}
 
 // MessageRetractedEvent tells a frontend to remove a message it had already
 // shown: a later fold (Writers ledger stop, ban, role strip) withdrew the
-// standing that admitted it (CORD-03 §1 take-backs).
+// standing that admitted it (CORD-03 §1 take-backs), or its author deleted it
+// with a NIP-09 kind-5 delete. For an author delete, Author is the delete's
+// author and matches the message's author; it is zero for a moderation
+// take-back.
 type MessageRetractedEvent struct {
 	Community [32]byte
 	Channel   [32]byte
 	ID        nostr.ID
+	Author    nostr.PubKey
 }
 
 func (MessageRetractedEvent) isEvent() {}

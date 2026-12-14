@@ -171,7 +171,10 @@ concord-cli send --community aeb5...6287 --channel d57a...20be --text "hello"
 Roll the Community to the next epoch, cryptographically cutting off the
 `--remove`d members (CORD-06). The refounder must hold the staff control
 root. The command prints the new epoch; survivors adopt the rotation when
-they next `listen` (or via the engine's `AdoptBaseRekey`).
+they next `listen`. A session that was closed across one or more rotations
+walks every missed epoch on its next open (`AdoptPendingRekeys`), so a
+refounding no longer strands an offline member on the outgoing root; the
+single-step primitive remains `AdoptBaseRekey`.
 
 ```sh
 concord-cli refound --community aeb5...6287 --remove 9c01...44be

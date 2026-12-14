@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"log"
+	"time"
 
 	"github.com/nosuta/concord-go/pkg/community"
 	"github.com/nosuta/concord-go/pkg/invite"
@@ -287,6 +288,107 @@ func (s *Session) AdoptBaseRekey(ctx context.Context) (bool, error) {
 		}
 	}
 	return false, nil
+}
+
+// epochCatchUpLimit bounds how many base rotations one catch-up follows. A
+// device that was away through several refoundings walks them in one pass; the
+// cap keeps a hostile relay chain from making a single open loop forever.
+const epochCatchUpLimit = 32
+
+// rekeyCatchUpInterval bounds how often a session probes relays for rotations
+// it missed while closed. One probe is a one-shot fetch per private channel
+// plus the next base rotation, and a frontend that opens channels back to back
+// must not pay for it on every call. Rotations published while the session runs
+// arrive on the live Run subscription instead.
+const rekeyCatchUpInterval = 30 * time.Second
+
+// rekeyCatchUpTimeout bounds one probe so a slow relay cannot hold a live Run
+// subscription or a channel catch-up hostage.
+const rekeyCatchUpTimeout = 6 * time.Second
+
+// AdoptPendingRekeys advances the session through every channel and base
+// rotation it missed, returning how many base epochs it adopted (CORD-06
+// §2-3). Adopting a rotation is the only way to read the state and messages
+// wrapped under the new community_root.
+//
+// Live subscriptions replay only wraps newer than the session start, and a
+// sync pass deliberately skips the rotation watch scopes, so a client that was
+// closed across a refounding stayed on the outgoing root indefinitely: old
+// history remained readable while every new edition and post was invisible.
+// This walk is what closes that gap on a cold start.
+//
+// Each step adopts channel rotations before the base rotation, because a
+// channel rekey is sealed under the root it rotates away from. The final step
+// (no next base rotation) still covers standalone channel rotations.
+func (s *Session) AdoptPendingRekeys(ctx context.Context) (int, error) {
+	if s.client.cfg.Pool == nil {
+		return 0, ErrNoPool
+	}
+	advanced := 0
+	for step := 0; step < epochCatchUpLimit; step++ {
+		if err := ctx.Err(); err != nil {
+			return advanced, err
+		}
+		// A channel rekey is sealed under the prior root, so it must land
+		// before AdoptBaseRekey moves the session past that root.
+		if _, err := s.AdoptChannelRekeys(ctx); err != nil {
+			return advanced, err
+		}
+		adopted, err := s.AdoptBaseRekey(ctx)
+		if err != nil {
+			return advanced, err
+		}
+		if !adopted {
+			return advanced, nil
+		}
+		advanced++
+	}
+	return advanced, nil
+}
+
+// catchUpRekeys runs AdoptPendingRekeys at most once per interval and reports
+// how many base epochs it adopted. Errors are announced, not returned to the
+// caller's flow: a session stuck on an outgoing root still reads its history,
+// and a relay hiccup must not fail a channel open or the live loop. Callers
+// must not hold s.mu.
+func (s *Session) catchUpRekeys(parent context.Context) (int, error) {
+	if s.client.cfg.Pool == nil || parent.Err() != nil {
+		return 0, nil
+	}
+	s.rekeyMu.Lock()
+	defer s.rekeyMu.Unlock()
+	now := s.client.Now()
+	if s.rekeysCheckedAt != 0 && now-s.rekeysCheckedAt < wire.Millis(rekeyCatchUpInterval/time.Millisecond) {
+		return 0, nil
+	}
+	s.rekeysCheckedAt = now
+	ctx, cancel := context.WithTimeout(parent, rekeyCatchUpTimeout)
+	defer cancel()
+	advanced, err := s.AdoptPendingRekeys(ctx)
+	if advanced > 0 {
+		// The adoption reset the fold; Run refills it before subscribing so
+		// the current epoch's roles, metadata and channels are present.
+		s.rekeysAdopted = true
+	}
+	if err != nil {
+		if parent.Err() == nil && !errors.Is(err, context.DeadlineExceeded) {
+			s.emitError("epoch-catchup", err)
+		}
+		return advanced, err
+	}
+	return advanced, nil
+}
+
+// takeRekeyAdoption reports whether a catch-up advanced the epoch since the
+// last call, clearing the flag. Run uses it to refill the fold that adopting a
+// rotation reset, even when another caller (a channel catch-up) performed the
+// adoption first.
+func (s *Session) takeRekeyAdoption() bool {
+	s.rekeyMu.Lock()
+	defer s.rekeyMu.Unlock()
+	adopted := s.rekeysAdopted
+	s.rekeysAdopted = false
+	return adopted
 }
 
 // adoptBaseRekeyOpened verifies one opened base-rotation rumor and adopts it

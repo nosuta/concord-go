@@ -173,6 +173,15 @@ type Session struct {
 	// timeline uses it to mark where the key rotated. Reset when the access
 	// advances.
 	epochAt wire.Millis
+	// rekeyMu serializes the offline rotation catch-up (CORD-06 §2-3) and
+	// guards rekeysCheckedAt. The catch-up costs relay round-trips, so a
+	// channel open shortly after a pass skips it; rotations published while
+	// the session runs arrive on the live Run subscription.
+	rekeyMu         sync.Mutex
+	rekeysCheckedAt wire.Millis
+	// rekeysAdopted records that a catch-up advanced the epoch since the last
+	// fold refill (see takeRekeyAdoption).
+	rekeysAdopted bool
 }
 
 func newSession(c *Client, account nostr.PubKey, access community.Access, relays []string, channels []community.Channel, names map[[32]byte]string) (*Session, error) {
@@ -2194,6 +2203,12 @@ func (s *Session) sync(ctx context.Context, includeChat bool) (SyncResult, error
 	if s.client.cfg.Pool == nil {
 		return SyncResult{}, ErrNoPool
 	}
+	// A device that was closed across a CORD-06 refounding keeps the outgoing
+	// root: live subscriptions only replay rotations newer than the session
+	// start, and a sync pass skips the rotation watch scopes. Adopt whatever was
+	// missed before deriving scopes, or this pass would refetch a frozen epoch
+	// while every current edition and post sits under the new one.
+	_, _ = s.catchUpRekeys(ctx)
 	scopes, err := s.scopes()
 	if err != nil {
 		return SyncResult{}, err
@@ -2309,6 +2324,11 @@ func (s *Session) SyncChannel(ctx context.Context, channelID [32]byte) (SyncResu
 	if s.client.cfg.Pool == nil {
 		return SyncResult{}, ErrNoPool
 	}
+	// Adopt rotations missed while the app was closed before deriving the
+	// channel's scopes: otherwise this catch-up fetches the outgoing epoch,
+	// stores nothing, and leaves the new posts under an address nobody reads
+	// (the same failure that once left a channel looking empty).
+	_, _ = s.catchUpRekeys(ctx)
 	scopes := s.chatScopesFor(channelID)
 	if len(scopes) == 0 {
 		return SyncResult{}, ErrUnknownChannel
@@ -3152,6 +3172,23 @@ func (s *Session) Run(ctx context.Context) error {
 		}
 	}()
 
+	// A refounding published while the app was closed is older than every live
+	// Since, so the subscriptions below can never replay it. Adopt it (and any
+	// channel rotations) once before subscribing, then refill the fold the
+	// adoption reset: roles, metadata and channel definitions live in the new
+	// epoch's Control Plane, which a live subscription will not re-read from the
+	// past. This is the cold-start repair for a member who was offline across a
+	// refounding; while online, the rekey scopes below adopt rotations live.
+	if n, _ := s.catchUpRekeys(ctx); n > 0 || s.takeRekeyAdoption() {
+		stateCtx, stateCancel := context.WithTimeout(ctx, runCatchUpSyncTimeout)
+		_, syncErr := s.sync(stateCtx, false)
+		timedOut := stateCtx.Err() != nil
+		stateCancel()
+		if syncErr != nil && !timedOut && ctx.Err() == nil {
+			s.emitError("epoch-catchup-sync", syncErr)
+		}
+	}
+
 	// retryDelay spaces out resubscribes. It starts at the floor and doubles
 	// while attempts keep ending early, so a relay set that CLOSEs every
 	// subscription costs at most one REQ set per ceiling instead of a hot loop.
@@ -3255,6 +3292,9 @@ const (
 	// runResubscribeHealthyAfter is how long a subscription set must have
 	// survived to be considered healthy, resetting the backoff.
 	runResubscribeHealthyAfter = 30 * time.Second
+	// runCatchUpSyncTimeout bounds the state sync that refills the fold after
+	// Run adopted a rotation missed while the app was closed.
+	runCatchUpSyncTimeout = 20 * time.Second
 )
 
 // nextRunResubscribeDelay returns the wait before the next resubscribe: the

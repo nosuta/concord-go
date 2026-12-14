@@ -597,7 +597,7 @@ func TestRunReceivesChat(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- session.Run(ctx) }()
-	pool.waitForSubscribers(t, 3) // control + guestbook + one channel
+	pool.waitForSubscribers(t, 2) // state group + chat group
 
 	wrap := chatWrap(t, session.Access(), session.Channels()[0], nostr.SecretKey{8}, "hi there", c.Now())
 	pool.emit(wrap)

@@ -24,6 +24,9 @@ type fakePool struct {
 	publishURLs   [][]string
 	fetchURLs     [][]string
 	subscribeURLs [][]string
+	// subscribeFilters records each SubscribeMany filter, so a test can assert
+	// what one subscription actually asks for (live coalescing).
+	subscribeFilters []nostr.Filter
 
 	// honorLimit makes FetchMany return at most filter.Limit matching events
 	// (newest first), like a real relay. Off by default: most tests use the fake
@@ -35,11 +38,12 @@ func newFakePool() *fakePool {
 	return &fakePool{subs: map[chan nostr.RelayEvent]struct{}{}}
 }
 
-func (p *fakePool) SubscribeMany(ctx context.Context, urls []string, _ nostr.Filter, _ nostr.SubscriptionOptions) chan nostr.RelayEvent {
+func (p *fakePool) SubscribeMany(ctx context.Context, urls []string, filter nostr.Filter, _ nostr.SubscriptionOptions) chan nostr.RelayEvent {
 	ch := make(chan nostr.RelayEvent, 64)
 	p.mu.Lock()
 	p.subs[ch] = struct{}{}
 	p.subscribeURLs = append(p.subscribeURLs, append([]string(nil), urls...))
+	p.subscribeFilters = append(p.subscribeFilters, filter)
 	p.mu.Unlock()
 	go func() {
 		<-ctx.Done()
@@ -178,7 +182,7 @@ func (p *fakePool) dropSubscribers() {
 	p.dropSubscribersN(-1)
 }
 
-// dropOneSubscriber closes a single live subscription channel, as one plane
+// dropOneSubscriber closes a single live subscription channel, as one group
 // whose relays answered CLOSED would.
 func (p *fakePool) dropOneSubscriber() {
 	p.dropSubscribersN(1)
@@ -244,6 +248,13 @@ func (p *fakePool) fetchedFrom(relay string) bool {
 		}
 	}
 	return false
+}
+
+// subscribeFilterSnapshot returns the filters handed to SubscribeMany so far.
+func (p *fakePool) subscribeFilterSnapshot() []nostr.Filter {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]nostr.Filter(nil), p.subscribeFilters...)
 }
 
 // subscribedTo reports whether any subscribe call targeted the given relay URL.

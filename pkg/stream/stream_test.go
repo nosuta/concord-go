@@ -92,6 +92,45 @@ func TestSubscribeRawKindsDeliversWithoutOpening(t *testing.T) {
 	}
 }
 
+func TestSubscribeAddressesRawKindsMergesAuthors(t *testing.T) {
+	p := &testPool{events: make(chan nostr.RelayEvent, 1)}
+	a := nostr.SecretKey{1}.Public()
+	b := nostr.SecretKey{2}.Public()
+	wrap := nostr.Event{
+		ID:        nostr.ID{1},
+		PubKey:    b,
+		Kind:      giftwrap.KindStreamWrap,
+		CreatedAt: 5,
+	}
+	p.events <- nostr.RelayEvent{Event: wrap}
+	close(p.events)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	out := make(chan nostr.Event, 1)
+	kinds := []nostr.Kind{nostr.KindGiftWrap, giftwrap.KindEphemeralWrap}
+	if err := SubscribeAddressesRawKinds(ctx, p, []string{"ws://relay"}, kinds, []nostr.PubKey{a, b}, 42, out); err != nil {
+		t.Fatalf("SubscribeAddressesRawKinds: %v", err)
+	}
+	select {
+	case got := <-out:
+		if got.ID != wrap.ID {
+			t.Fatalf("delivered %v, want %v", got.ID, wrap.ID)
+		}
+	default:
+		t.Fatal("merged subscription did not deliver the wrap")
+	}
+	if len(p.filter.Authors) != 2 || p.filter.Authors[0] != a || p.filter.Authors[1] != b {
+		t.Fatalf("authors = %v, want [%v %v]", p.filter.Authors, a, b)
+	}
+	if len(p.filter.Kinds) != 2 || p.filter.Kinds[1] != giftwrap.KindEphemeralWrap {
+		t.Fatalf("kinds = %v", p.filter.Kinds)
+	}
+	if p.filter.Since != 42 {
+		t.Fatalf("since = %d, want 42", p.filter.Since)
+	}
+}
+
 func TestSubscribeCancellationWithBlockedConsumer(t *testing.T) {
 	p := &testPool{events: make(chan nostr.RelayEvent)}
 	s, wrap := testStream(t, p)

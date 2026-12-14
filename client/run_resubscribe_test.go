@@ -34,12 +34,12 @@ func TestRunResubscribesAfterRelaysClose(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() { _ = session.Run(ctx) }()
-	pool.waitForSubscribers(t, 3) // control + guestbook + one channel
+	pool.waitForSubscribers(t, 2) // state group + chat group
 
 	// Every relay CLOSEs every subscription.
 	pool.dropSubscribers()
 	// Run backs off briefly, then rebuilds the whole set.
-	waitForSubscribersAtLeast(t, pool, 3)
+	waitForSubscribersAtLeast(t, pool, 2)
 
 	wrap := chatWrap(t, session.Access(), session.Channels()[0], nostr.SecretKey{8}, "back online", c.Now())
 	msg := awaitLiveMessage(t, pool, wrap, sub.Events())
@@ -48,10 +48,11 @@ func TestRunResubscribesAfterRelaysClose(t *testing.T) {
 	}
 }
 
-// TestRunResubscribesWhenOnePlaneCloses covers the per-plane case: a single
-// plane's subscriptions ending must rebuild the set too, otherwise that
-// channel's live updates (and its unread) stop while the community stays open.
-func TestRunResubscribesWhenOnePlaneCloses(t *testing.T) {
+// TestRunResubscribesWhenOneGroupCloses covers the partial case: a single
+// subscription group ending must rebuild the set too, otherwise the planes it
+// carried (a channel's live updates and its unread) stop while the community
+// stays open.
+func TestRunResubscribesWhenOneGroupCloses(t *testing.T) {
 	pool := newFakePool()
 	mem := store.NewMemStore()
 	t.Cleanup(func() { _ = mem.Close() })
@@ -71,13 +72,13 @@ func TestRunResubscribesWhenOnePlaneCloses(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	go func() { _ = session.Run(ctx) }()
-	pool.waitForSubscribers(t, 3)
+	pool.waitForSubscribers(t, 2)
 
-	// One plane's relays CLOSE; the others stay up.
+	// One group's relays CLOSE; the other stays up.
 	pool.dropOneSubscriber()
 	// The set is rebuilt (the old subscriptions are replaced, so the count comes
 	// back to the full set).
-	waitForSubscribersAtLeast(t, pool, 3)
+	waitForSubscribersAtLeast(t, pool, 2)
 
 	wrap := chatWrap(t, session.Access(), session.Channels()[0], nostr.SecretKey{8}, "still here", c.Now())
 	msg := awaitLiveMessage(t, pool, wrap, sub.Events())
@@ -166,7 +167,7 @@ func TestRunStopsOnCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- session.Run(ctx) }()
-	pool.waitForSubscribers(t, 3)
+	pool.waitForSubscribers(t, 2)
 	pool.dropSubscribers()
 	cancel()
 	select {

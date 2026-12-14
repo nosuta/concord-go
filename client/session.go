@@ -3178,24 +3178,26 @@ func (s *Session) Run(ctx context.Context) error {
 			return err
 		}
 		subCtx, cancel := context.WithCancel(ctx)
+		groups := s.liveGroups(ctx, scopes)
 		var wg sync.WaitGroup
-		wg.Add(len(scopes))
-		for _, sc := range scopes {
-			go func(sc planeScope) {
+		wg.Add(len(groups))
+		for _, g := range groups {
+			go func(g *liveGroup) {
 				defer wg.Done()
-				s.subscribe(subCtx, sc)
+				s.subscribeGroup(subCtx, g)
 				// A subscription that ends while subCtx is still live ended on
-				// its own: every relay answered CLOSED for that plane. Wake Run to
-				// rebuild the whole set; leaving it to end silently would stop
-				// live updates for just that plane, which the user experiences as
-				// a channel that never gains unread again.
+				// its own: every relay answered CLOSED for the planes it
+				// carried. Wake Run to rebuild the whole set; leaving it to end
+				// silently would stop live updates for just those planes, which
+				// the user experiences as a channel that never gains unread
+				// again.
 				if subCtx.Err() == nil {
 					select {
 					case s.runPlaneEnd <- struct{}{}:
 					default:
 					}
 				}
-			}(sc)
+			}(g)
 		}
 		done := make(chan struct{})
 		go func() {
@@ -3324,23 +3326,71 @@ func liveOnlySince(liveSince wire.Millis) nostr.Timestamp {
 	return 0
 }
 
-func (s *Session) subscribe(ctx context.Context, sc planeScope) {
-	st := stream.New(s.client.cfg.Pool, s.Relays(), sc.keys)
-	kinds := []nostr.Kind{nostr.KindGiftWrap}
-	if sc.plane == community.PlaneChat {
-		// Chat also carries ephemeral wraps (CORD-08).
-		kinds = append(kinds, giftwrap.KindEphemeralWrap)
+// liveGroup is a set of plane scopes served by one live subscription. The
+// scopes in a group share a wrap-kind set, so a single REQ whose Authors is the
+// union of their addresses covers them all; each wrap is demuxed back to the
+// scope(s) belonging to the address it was wrapped at.
+type liveGroup struct {
+	kinds   []nostr.Kind
+	since   nostr.Timestamp
+	authors []nostr.PubKey
+	scopes  map[nostr.PubKey][]planeScope
+}
+
+// liveGroups folds a session's scopes into as few live subscriptions as the
+// wrap kinds allow. Every scope subscribes with {kinds:[1059], authors:<one
+// address>}, so scopes that differ only by address merge into one REQ: a
+// community with N channels costs two live subscriptions per relay (state
+// planes and chat) instead of several per channel, and a restricted channel no
+// longer adds one per writer.
+//
+// The merged Since is the earliest in the group, so merging cannot introduce a
+// gap; the extra replay it can cause is dropped before decryption by the folded
+// check in subscribeGroup.
+func (s *Session) liveGroups(ctx context.Context, scopes []planeScope) []*liveGroup {
+	// Keyed on whether the group carries ephemeral wraps; that is the only
+	// filter difference between scopes today.
+	byKinds := make(map[bool]*liveGroup, 2)
+	groups := make([]*liveGroup, 0, 2)
+	for _, sc := range scopes {
+		chat := sc.plane == community.PlaneChat
+		since := s.liveSinceForScope(ctx, sc)
+		g := byKinds[chat]
+		if g == nil {
+			kinds := []nostr.Kind{nostr.KindGiftWrap}
+			if chat {
+				// Chat also carries ephemeral wraps (CORD-08).
+				kinds = append(kinds, giftwrap.KindEphemeralWrap)
+			}
+			g = &liveGroup{
+				kinds:  kinds,
+				since:  since,
+				scopes: make(map[nostr.PubKey][]planeScope),
+			}
+			byKinds[chat] = g
+			groups = append(groups, g)
+		} else if since == 0 || (g.since != 0 && since < g.since) {
+			// Zero means "no lower bound", so it always wins; otherwise the
+			// oldest bound keeps every scope in the group gap-free.
+			g.since = since
+		}
+		if _, seen := g.scopes[sc.address]; !seen {
+			g.authors = append(g.authors, sc.address)
+		}
+		g.scopes[sc.address] = append(g.scopes[sc.address], sc)
 	}
-	st.Since = s.liveSinceForScope(ctx, sc)
+	return groups
+}
+
+// subscribeGroup serves one live group: a single subscription over the group's
+// addresses, with each wrap applied to the scope(s) it was wrapped for.
+func (s *Session) subscribeGroup(ctx context.Context, g *liveGroup) {
 	raw := make(chan nostr.Event)
 	go func() {
 		defer close(raw)
-		_ = st.SubscribeRawKinds(ctx, kinds, raw)
+		_ = stream.SubscribeAddressesRawKinds(ctx, s.client.cfg.Pool, s.Relays(),
+			g.kinds, g.authors, g.since, raw)
 	}()
-	channel := [32]byte{}
-	if sc.hasChannel {
-		channel = sc.channel
-	}
 	// applied counts events handled on this subscription so a large relay
 	// backfill periodically yields to the Web worker's event loop; otherwise
 	// the decrypt/apply loop starves queued RPCs (GUI-27).
@@ -3350,21 +3400,30 @@ func (s *Session) subscribe(ctx context.Context, sc planeScope) {
 		if applied%yieldEvery == 0 {
 			yieldToRuntime()
 		}
-		// Drop wraps already folded into state before opening them: opening is
-		// a NIP-44 decrypt plus a seal verify, which for an external (NIP-07)
-		// signer is a round-trip to the browser extension. A relay backfill
-		// redelivers wraps a previous session already folded, so this is the
-		// difference between a warm open costing a handful of decrypts and one
-		// per stored wrap (R1).
-		if s.isFolded(wrap.ID) {
-			continue
-		}
-		opened, err := stream.OpenEvent(wrap, sc.keys)
-		if err != nil {
-			continue
-		}
-		if s.applyOpenedLive(ctx, sc, channel, opened) {
-			return
+		// A relay may ignore the authors filter, and one subscription now
+		// covers several scopes, so a wrap with no matching address is normal
+		// and is dropped without attempting a decrypt.
+		for _, sc := range g.scopes[wrap.PubKey] {
+			// Drop wraps already folded into state before opening them: opening
+			// is a NIP-44 decrypt plus a seal verify, which for an external
+			// (NIP-07) signer is a round-trip to the browser extension. A relay
+			// backfill redelivers wraps a previous session already folded, so
+			// this is the difference between a warm open costing a handful of
+			// decrypts and one per stored wrap (R1).
+			if s.isFolded(wrap.ID) {
+				continue
+			}
+			opened, err := stream.OpenEvent(wrap, sc.keys)
+			if err != nil {
+				continue
+			}
+			channel := [32]byte{}
+			if sc.hasChannel {
+				channel = sc.channel
+			}
+			if s.applyOpenedLive(ctx, sc, channel, opened) {
+				return
+			}
 		}
 	}
 }

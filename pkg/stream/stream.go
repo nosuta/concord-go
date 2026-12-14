@@ -103,12 +103,30 @@ func (s *Stream) SubscribeKinds(ctx context.Context, kinds []nostr.Kind, out cha
 // are round-trips to the browser extension, and a relay backfill redelivers
 // wraps a previous session already folded.
 func (s *Stream) SubscribeRawKinds(ctx context.Context, kinds []nostr.Kind, out chan<- nostr.Event) error {
-	filter := nostr.Filter{
-		Kinds:   kinds,
-		Authors: []nostr.PubKey{s.Key.PublicKey},
-		Since:   s.Since,
-	}
-	events := s.Pool.SubscribeMany(ctx, s.Relays, filter, nostr.SubscriptionOptions{})
+	return SubscribeAddressesRawKinds(ctx, s.Pool, s.Relays, kinds,
+		[]nostr.PubKey{s.Key.PublicKey}, s.Since, out)
+}
+
+// SubscribeAddressesRawKinds opens one subscription covering several stream
+// addresses and yields the raw wraps. A wrap can only be opened with the
+// keyset of the address it was wrapped at (giftwrap.OpenWrap checks
+// wrap.PubKey), so the caller demuxes on wrap.PubKey to pick the keyset.
+//
+// One REQ per group is what keeps a session's live subscription count low:
+// Concord derives a stream per plane, per channel, per restricted-channel
+// writer and per watched rotation, and one REQ each fans a single community out
+// to dozens of subscriptions on every relay.
+func SubscribeAddressesRawKinds(
+	ctx context.Context,
+	pool Pool,
+	relays []string,
+	kinds []nostr.Kind,
+	authors []nostr.PubKey,
+	since nostr.Timestamp,
+	out chan<- nostr.Event,
+) error {
+	filter := nostr.Filter{Kinds: kinds, Authors: authors, Since: since}
+	events := pool.SubscribeMany(ctx, relays, filter, nostr.SubscriptionOptions{})
 	for {
 		select {
 		case <-ctx.Done():

@@ -78,6 +78,11 @@ av/             separate Go module (github.com/nosuta/concord-go/av): headless
 - `modernc.org/sqlite` is the native (CLI) driver and is pure Go: keep it
   CGO-free and do not add C-based SQLite drivers. On Web the frontend provides
   the driver: see `pkg/store/sqlitestore/driver_js.go`.
+- **Releasing feeds the GUI's web deploy.** `../nosuta` pins a published tag of
+  this module in `go/go.mod`, and its Cloudflare Pages build uses published
+  modules (never `go.work`). Tag and push here first, then bump the dependency
+  and push the release there: that push to `main` is what deploys the web app
+  (there is no CI workflow or manual deploy step).
 - Adding a dependency: edit `go.mod`/`go.sum` via `go get`/`go mod tidy`, and
   confirm the build still works offline if the module cache already has it.
 

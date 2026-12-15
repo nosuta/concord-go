@@ -84,6 +84,10 @@ type HistoryMessage struct {
 	// RoleMentions are the CORD-04 §8 role pings that notify this account.
 	// The fold resolves them from the stored rumor and the current Roster.
 	RoleMentions []community.RoleMention
+	// MentionsEveryone is true when the message carries an effective
+	// @everyone ping: its text names @everyone and its author holds
+	// MENTION_EVERYONE server-wide (the owner always does) — CORD-04 §3.
+	MentionsEveryone bool
 }
 
 // latestMessage caches a channel's newest live chat message so repeated unread
@@ -238,6 +242,7 @@ func (s *Session) historyMessage(channelID [32]byte, rumor nostr.Event) HistoryM
 	message.Emojis = emojiTagsOf(rumor.Tags)
 	message.Media = mediaTagsOf(rumor.Tags)
 	message.RoleMentions = s.state.RoleMentions(rumor, s.account)
+	message.MentionsEveryone = s.state.MentionsEveryone(rumor)
 	return message
 }
 

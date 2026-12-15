@@ -65,7 +65,10 @@ type ThreadReply struct {
 	Emojis []CustomEmoji
 	// Media are the NIP-92 `imeta` attachments the reply carries.
 	Media []MediaAttachment
-	Tags  nostr.Tags
+	// MentionsEveryone is true when the reply carries an effective @everyone
+	// ping (CORD-04 §3).
+	MentionsEveryone bool
+	Tags             nostr.Tags
 }
 
 // ThreadSummary is one root's reply aggregate for the timeline's grouped row.
@@ -214,6 +217,7 @@ func (s *Session) threadReplyFromRumor(channelID [32]byte, rumor nostr.Event) Th
 	reply.QuoteID, reply.QuoteAuthor = quoteOf(rumor)
 	reply.Emojis = emojiTagsOf(rumor.Tags)
 	reply.Media = mediaTagsOf(rumor.Tags)
+	reply.MentionsEveryone = s.state.MentionsEveryone(rumor)
 	if tag := rumor.Tags.Find("E"); tag != nil {
 		if id, err := nostr.IDFromHex(tag[1]); err == nil {
 			reply.Root = id

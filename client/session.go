@@ -1306,19 +1306,20 @@ func (s *Session) applyChatLocked(channelID [32]byte, rumor nostr.Event) {
 		s.recordShownLocked(channelID, rumor)
 	} else {
 		s.client.bus.Publish(MessageEvent{
-			Community:    s.communityID,
-			Channel:      channelID,
-			Author:       rumor.PubKey,
-			Content:      rumor.Content,
-			At:           at,
-			ExpiresAt:    expiresAt,
-			Rumor:        rumor,
-			QuoteID:      quote.ID,
-			QuoteAuthor:  quote.Author,
-			Subject:      subjectOf(rumor),
-			Emojis:       emojiTagsOf(rumor.Tags),
-			Media:        mediaTagsOf(rumor.Tags),
-			RoleMentions: s.state.RoleMentions(rumor, s.account),
+			Community:        s.communityID,
+			Channel:          channelID,
+			Author:           rumor.PubKey,
+			Content:          rumor.Content,
+			At:               at,
+			ExpiresAt:        expiresAt,
+			Rumor:            rumor,
+			QuoteID:          quote.ID,
+			QuoteAuthor:      quote.Author,
+			Subject:          subjectOf(rumor),
+			Emojis:           emojiTagsOf(rumor.Tags),
+			Media:            mediaTagsOf(rumor.Tags),
+			RoleMentions:     s.state.RoleMentions(rumor, s.account),
+			MentionsEveryone: s.state.MentionsEveryone(rumor),
 		})
 		s.recordShownLocked(channelID, rumor)
 	}
@@ -3572,6 +3573,16 @@ func (s *Session) RoleMentions(rumor nostr.Event, reader nostr.PubKey) []communi
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.state.RoleMentions(rumor, reader)
+}
+
+// MentionsEveryone reports whether a chat rumor carries an effective
+// @everyone ping (CORD-04 §3): the text names @everyone and the author holds
+// MENTION_EVERYONE server-wide (the owner always does). Callers hold no lock
+// on entry.
+func (s *Session) MentionsEveryone(rumor nostr.Event) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.state.MentionsEveryone(rumor)
 }
 
 // CanAct reports whether actor may apply one permission bit to target: the bit

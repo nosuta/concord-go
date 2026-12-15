@@ -35,7 +35,9 @@ type Mention struct {
 // account, such as npub1... or nprofile1...; a bare npub anywhere also counts,
 // and a p tag for the account counts as the mention-notification convention.
 // An "@name" spelling is client-specific and never authoritative, so it is
-// deliberately not matched. It scans up to DefaultMentionScan newest stored
+// deliberately not matched, except @everyone from an author holding
+// MENTION_EVERYONE server-wide (the owner always does) — CORD-04 §3 — which
+// notifies every member. It scans up to DefaultMentionScan newest stored
 // messages per channel, so it is a recent-activity view, not a full archive
 // search.
 func (c *Client) Mentions(ctx context.Context, account nostr.PubKey, limit int) ([]Mention, error) {
@@ -56,7 +58,7 @@ func (c *Client) Mentions(ctx context.Context, account nostr.PubKey, limit int) 
 				if m.Author == account {
 					continue
 				}
-				if !mentionsAccount(m.Content, account) && !taggedMention(m.Tags, account) {
+				if !mentionsAccount(m.Content, account) && !taggedMention(m.Tags, account) && !m.MentionsEveryone {
 					continue
 				}
 				out = append(out, Mention{
@@ -78,7 +80,7 @@ func (c *Client) Mentions(ctx context.Context, account nostr.PubKey, limit int) 
 				if r.Author == account {
 					continue
 				}
-				if !mentionsAccount(r.Content, account) && !taggedMention(r.Tags, account) {
+				if !mentionsAccount(r.Content, account) && !taggedMention(r.Tags, account) && !r.MentionsEveryone {
 					continue
 				}
 				out = append(out, Mention{

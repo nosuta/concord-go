@@ -50,6 +50,9 @@ type MessageEvent struct {
 	Rumor nostr.Event
 	// RoleMentions are the CORD-04 §8 role pings that notify this account.
 	RoleMentions []community.RoleMention
+	// MentionsEveryone is true when the message carries an effective
+	// @everyone ping for this session (CORD-04 §3).
+	MentionsEveryone bool
 }
 
 func (MessageEvent) isEvent() {}

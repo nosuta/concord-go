@@ -139,3 +139,101 @@ func TestMentionsAcrossSessions(t *testing.T) {
 		t.Fatalf("marker moved backward: %d", at)
 	}
 }
+
+// TestMentionsEveryoneAcrossSessions covers @everyone in the Inbox mentions
+// scan: the owner's post notifies a member, while a plain member's post does
+// not notify anyone. Both top-level messages and threaded replies count.
+func TestMentionsEveryoneAcrossSessions(t *testing.T) {
+	ctx := context.Background()
+	pool := newFakePool()
+	mem := store.NewMemStore()
+	t.Cleanup(func() { _ = mem.Close() })
+	c, err := New(Config{Pool: pool, Store: mem})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	owner, err := c.AddAccount(nostr.SecretKey{51})
+	if err != nil {
+		t.Fatalf("add owner: %v", err)
+	}
+	channelID := [32]byte{9}
+	ownerSession, err := c.CreateCommunity(owner, CommunityOptions{Channels: []community.Channel{{ID: channelID}}})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	member, err := c.AddAccount(nostr.SecretKey{52})
+	if err != nil {
+		t.Fatalf("add member: %v", err)
+	}
+	memberSession, err := c.OpenSession(member, memberView(ownerSession.Access()))
+	if err != nil {
+		t.Fatalf("member session: %v", err)
+	}
+	if err := memberSession.AddChannel(ownerSession.Channels()[0]); err != nil {
+		t.Fatalf("add channel: %v", err)
+	}
+	ingest := func(session *Session, wrap nostr.Event) {
+		t.Helper()
+		ch := session.Channels()[0]
+		keys, err := community.ChatKeys(session.Access(), ch)
+		if err != nil {
+			t.Fatalf("chat keys: %v", err)
+		}
+		opened, err := stream.OpenEvent(wrap, keys.ReadView())
+		if err != nil {
+			t.Fatalf("open wrap: %v", err)
+		}
+		if err := session.ApplyOpened(ctx, community.PlaneChat, channelID, opened); err != nil {
+			t.Fatalf("apply: %v", err)
+		}
+	}
+
+	// The owner holds MENTION_EVERYONE, so their @everyone post reaches the
+	// member's Inbox.
+	wrap, err := ownerSession.SendMessage(ctx, channelID, "hi @everyone", c.Now())
+	if err != nil {
+		t.Fatalf("owner send: %v", err)
+	}
+	ingest(memberSession, wrap)
+	mentions, err := c.Mentions(ctx, member, 0)
+	if err != nil {
+		t.Fatalf("Mentions: %v", err)
+	}
+	if len(mentions) != 1 || mentions[0].Author != owner {
+		t.Fatalf("member mentions = %+v, want owner's @everyone", mentions)
+	}
+
+	// A plain member has no MENTION_EVERYONE bit, so their @everyone post is
+	// not a mention.
+	wrap, err = memberSession.SendMessage(ctx, channelID, "member @everyone", c.Now())
+	if err != nil {
+		t.Fatalf("member send: %v", err)
+	}
+	ingest(ownerSession, wrap)
+	mentions, err = c.Mentions(ctx, owner, 0)
+	if err != nil {
+		t.Fatalf("owner Mentions: %v", err)
+	}
+	if len(mentions) != 0 {
+		t.Fatalf("unauthorized @everyone counted: %+v", mentions)
+	}
+
+	// A threaded reply from the owner reaches the member's Inbox too.
+	_, rootRumor, err := ownerSession.SendMessageRumor(ctx, channelID, "thread root", c.Now())
+	if err != nil {
+		t.Fatalf("root send: %v", err)
+	}
+	rootRef := ThreadRef{ID: rootRumor.ID, Author: owner, Kind: ownerSession.ChatKind()}
+	replyWrap, _, err := ownerSession.SendThreadReply(ctx, channelID, rootRef, rootRef, "reply @everyone", c.Now())
+	if err != nil {
+		t.Fatalf("owner reply: %v", err)
+	}
+	ingest(memberSession, replyWrap)
+	mentions, err = c.Mentions(ctx, member, 0)
+	if err != nil {
+		t.Fatalf("member Mentions after reply: %v", err)
+	}
+	if len(mentions) != 2 {
+		t.Fatalf("member mentions = %+v, want top-level and reply", mentions)
+	}
+}

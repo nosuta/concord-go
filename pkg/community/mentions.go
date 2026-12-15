@@ -45,6 +45,49 @@ func ParseRoleMentions(rumor nostr.Event) [][32]byte {
 	return out
 }
 
+// mentionsEveryoneText reports whether content names @everyone as a token.
+// The spelling is byte-exact, like a Role name (CORD-04 §8), and must not be
+// embedded in an email-like or path token or continue as a longer identifier.
+func mentionsEveryoneText(content string) bool {
+	const token = "@everyone"
+	for start := 0; ; {
+		i := strings.Index(content[start:], token)
+		if i < 0 {
+			return false
+		}
+		i += start
+		end := i + len(token)
+		if (i == 0 || !mentionTokenByte(content[i-1])) &&
+			(end == len(content) || !mentionTokenByte(content[end])) {
+			return true
+		}
+		start = i + 1
+	}
+}
+
+func mentionTokenByte(b byte) bool {
+	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' ||
+		b >= '0' && b <= '9' || b == '_' || b == '/' || b == '@'
+}
+
+// MentionsEveryone reports whether rumor carries an effective @everyone ping:
+// the text names @everyone and the author holds MENTION_EVERYONE server-wide
+// (the owner always does) — CORD-04 §3. A banned author's post and an Edit
+// never ping anew (CORD-04 §8).
+func (s *State) MentionsEveryone(rumor nostr.Event) bool {
+	if rumor.Kind == KindEdit || s.Bans.Banned(rumor.PubKey) {
+		return false
+	}
+	if !mentionsEveryoneText(rumor.Content) {
+		return false
+	}
+	if rumor.PubKey == s.Access.Identity.Owner {
+		return true
+	}
+	_, authorPerms := s.Roster.Rank(rumor.PubKey)
+	return authorPerms&PermMentionEveryone != 0
+}
+
 // RoleMentions returns the mentions that should notify reader. A role tag
 // only counts when the text beside it names the Role as "@" followed by its
 // CURRENT name byte for byte (so a stripped or renamed Role never pings

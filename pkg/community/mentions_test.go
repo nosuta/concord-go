@@ -107,6 +107,61 @@ func TestRoleMentions(t *testing.T) {
 	}
 }
 
+func TestMentionsEveryone(t *testing.T) {
+	st, a, owner, _, _, _ := mentionFixture(t)
+	cid := a.Identity.ID
+	author := nostr.SecretKey{6}.Public()
+	// The owner always holds MENTION_EVERYONE.
+	if !st.MentionsEveryone(mentionRumor(owner.Public(), "hi @everyone")) {
+		t.Error("owner @everyone did not ping")
+	}
+	// A plain member's @everyone is inactive, and only a standalone token counts.
+	if st.MentionsEveryone(mentionRumor(author, "hi @everyone")) {
+		t.Error("member without MENTION_EVERYONE pinged")
+	}
+	for _, content := range []string{
+		"mail@everyone.com", "@everyone_team", "@everyone2", "@Everyone", "hello",
+	} {
+		if st.MentionsEveryone(mentionRumor(owner.Public(), content)) {
+			t.Errorf("owner %q pinged", content)
+		}
+	}
+	for _, content := range []string{"@everyone", "hey @everyone!", "(@everyone)"} {
+		if !st.MentionsEveryone(mentionRumor(owner.Public(), content)) {
+			t.Errorf("owner %q did not ping", content)
+		}
+	}
+	// A Role carrying MENTION_EVERYONE activates the ping for its holder.
+	pingRole, _ := EncodeRoleV2(RoleV2{RoleID: [32]byte{0xc3}, Name: "Ping", Rank: "L", Permissions: PermMentionEveryone})
+	ed, _ := v2TestEdition(t, a, owner, VSKRoleV2, [32]byte{0xc3}, 1, nil, pingRole, nil)
+	if err := st.ApplyEdition(ed); err != nil {
+		t.Fatal(err)
+	}
+	grant, _ := (Grant{Member: author, RoleIDs: [][32]byte{{0xc3}}}).Encode()
+	ed, _ = v2TestEdition(t, a, owner, VSKGrant, grantLocator(cid, author), 1, nil, grant, nil)
+	if err := st.ApplyEdition(ed); err != nil {
+		t.Fatal(err)
+	}
+	if !st.MentionsEveryone(mentionRumor(author, "hey @everyone")) {
+		t.Error("MENTION_EVERYONE holder did not ping")
+	}
+	// An Edit never pings anew, and a banned author never pings.
+	edit := mentionRumor(author, "hey @everyone")
+	edit.Kind = KindEdit
+	edit.ID = edit.GetID()
+	if st.MentionsEveryone(edit) {
+		t.Error("Edit pinged @everyone")
+	}
+	ban, _ := (Banlist{Members: []nostr.PubKey{author}}).Encode()
+	ed, _ = v2TestEdition(t, a, owner, VSKBanlist, BanlistLocator(cid), 1, nil, ban, nil)
+	if err := st.ApplyEdition(ed); err != nil {
+		t.Fatal(err)
+	}
+	if st.MentionsEveryone(mentionRumor(author, "hey @everyone")) {
+		t.Error("banned author pinged @everyone")
+	}
+}
+
 func TestParseRoleMentionsCapAndValidation(t *testing.T) {
 	ids := make([][32]byte, MaxRoleMentions+5)
 	for i := range ids {

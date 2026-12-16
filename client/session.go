@@ -718,6 +718,36 @@ type planeScope struct {
 	access  bool
 	address nostr.PubKey
 	keys    stream.KeySet
+	// altKeys are additional conversation keys that may open wraps at the same
+	// address (a restricted Channel's writer address across read epochs, or a
+	// published history plane sharing an address). Open helpers try each.
+	altKeys []stream.KeySet
+}
+
+func (sc planeScope) openStored(wrap nostr.Event) (stream.Opened, error) {
+	opened, err := stream.OpenStoredEvent(wrap, sc.keys)
+	if err == nil {
+		return opened, nil
+	}
+	for _, keys := range sc.altKeys {
+		if candidate, altErr := stream.OpenStoredEvent(wrap, keys); altErr == nil {
+			return candidate, nil
+		}
+	}
+	return opened, err
+}
+
+func (sc planeScope) open(wrap nostr.Event) (stream.Opened, error) {
+	opened, err := stream.OpenEvent(wrap, sc.keys)
+	if err == nil {
+		return opened, nil
+	}
+	for _, keys := range sc.altKeys {
+		if candidate, altErr := stream.OpenEvent(wrap, keys); altErr == nil {
+			return candidate, nil
+		}
+	}
+	return opened, err
 }
 
 func (s *Session) scope(address nostr.PubKey) store.Scope {
@@ -764,7 +794,7 @@ func (s *Session) queryOpenedScopes(ctx context.Context, scopes []planeScope, qu
 			if results[i][j].HasRumor {
 				continue
 			}
-			opened, err := stream.OpenStoredEvent(results[i][j].Event, sc.keys)
+			opened, err := sc.openStored(results[i][j].Event)
 			if err != nil {
 				continue
 			}
@@ -2815,7 +2845,7 @@ func (s *Session) foldStored(ctx context.Context, sc planeScope) error {
 			}
 		}
 		if opened.Rumor.ID == (nostr.ID{}) {
-			opened, err = stream.OpenStoredEvent(wrap, sc.keys)
+			opened, err = sc.openStored(wrap)
 			if err != nil {
 				continue
 			}
@@ -3058,45 +3088,76 @@ func (s *Session) rememberChatScopeLocked(id [32]byte, sc planeScope) {
 	s.chatPast[id] = past
 }
 
-// writerChatScopes returns the Chat Plane scopes of a write-restricted
-// channel's writer addresses. CORD-03 §1 wraps posts at the writer address but
-// encrypts them to the channel's read key, and giftwrap.OpenWrap checks the
-// wrap author against the scope address — so a reader must open those wraps
-// with a key set whose address is the writer address and whose conv key is the
-// channel's read conv key. Without these scopes every restricted-channel post
-// is stored under an address nobody reads.
-func (s *Session) writerChatScopes(channelID [32]byte) []planeScope {
-	read, ok := s.chatScopeFor(channelID)
-	if !ok {
-		return nil
-	}
+// writerAddresses returns every writer address named by a restricted
+// Channel's Writers ledger, live or retired, deduplicated.
+func (s *Session) writerAddresses(channelID [32]byte) []nostr.PubKey {
 	s.mu.Lock()
 	ledger, has := s.state.Writers[channelID]
 	s.mu.Unlock()
 	if !has {
 		return nil
 	}
-	addresses := make([]nostr.PubKey, 0, len(ledger.Ledger)+len(ledger.Retired))
+	seen := map[nostr.PubKey]bool{}
+	out := make([]nostr.PubKey, 0, len(ledger.Ledger)+len(ledger.Retired))
+	add := func(addr [32]byte) {
+		pk := nostr.PubKey(addr)
+		if pk == (nostr.PubKey{}) || seen[pk] {
+			return
+		}
+		seen[pk] = true
+		out = append(out, pk)
+	}
 	for _, entry := range ledger.Ledger {
 		if entry.Kind == "writer" {
-			addresses = append(addresses, nostr.PubKey(entry.Writer))
+			add(entry.Writer)
 		}
 	}
 	for _, retired := range ledger.Retired {
-		addresses = append(addresses, nostr.PubKey(retired.Writer))
+		add(retired.Writer)
+	}
+	return out
+}
+
+// writerChatScopesFor returns one Chat Plane scope per writer address, with
+// every read epoch's conversation key attached (CORD-03 §1: a writer epoch can
+// outlive a rekey, and its wraps are encrypted to whichever read key was live).
+func (s *Session) writerChatScopesFor(channelID [32]byte, reads []planeScope) []planeScope {
+	if len(reads) == 0 {
+		return nil
+	}
+	addresses := s.writerAddresses(channelID)
+	if len(addresses) == 0 {
+		return nil
 	}
 	out := make([]planeScope, 0, len(addresses))
 	for _, addr := range addresses {
-		if addr == (nostr.PubKey{}) {
-			continue
+		primary := stream.KeySet{PublicKey: addr, ConvKey: reads[0].keys.ConvKey}
+		var alts []stream.KeySet
+		for _, read := range reads[1:] {
+			alts = append(alts, stream.KeySet{PublicKey: addr, ConvKey: read.keys.ConvKey})
 		}
 		out = append(out, planeScope{
 			plane: community.PlaneChat, channel: channelID, hasChannel: true,
-			address: addr,
-			keys:    stream.KeySet{PublicKey: addr, ConvKey: read.keys.ConvKey},
+			address: addr, keys: primary, altKeys: alts,
 		})
 	}
 	return out
+}
+
+// writerChatScopes returns the Chat Plane scopes of a write-restricted
+// channel's writer addresses using the current read key (the live path).
+// CORD-03 §1 wraps posts at the writer address but encrypts them to the
+// channel's read key, and giftwrap.OpenWrap checks the wrap author against the
+// scope address — so a reader must open those wraps with a key set whose
+// address is the writer address and whose conv key is the channel's read conv
+// key. Without these scopes every restricted-channel post is stored under an
+// address nobody reads.
+func (s *Session) writerChatScopes(channelID [32]byte) []planeScope {
+	read, ok := s.chatScopeFor(channelID)
+	if !ok {
+		return nil
+	}
+	return s.writerChatScopesFor(channelID, []planeScope{read})
 }
 
 // chatScopesFor returns a channel's Chat Plane scopes newest first: the live
@@ -3104,16 +3165,67 @@ func (s *Session) writerChatScopes(channelID [32]byte) []planeScope {
 // scopes of a restricted channel. History reads and backfill use it so a
 // CORD-06 rekey/refound does not hide older messages.
 func (s *Session) chatScopesFor(channelID [32]byte) []planeScope {
-	out := make([]planeScope, 0, 2)
+	// One scope per address; extra conversation keys for the same address ride
+	// in altKeys so store queries do not duplicate the scope.
+	byAddr := map[nostr.PubKey]int{}
+	var reads []planeScope
+	addRead := func(sc planeScope) {
+		if sc.address == nostr.ZeroPK {
+			return
+		}
+		if i, ok := byAddr[sc.address]; ok {
+			if sc.keys.ConvKey != reads[i].keys.ConvKey && len(reads[i].altKeys) == 0 {
+				reads[i].altKeys = append(reads[i].altKeys, stream.KeySet{PublicKey: sc.address, ConvKey: sc.keys.ConvKey})
+			} else if sc.keys.ConvKey != reads[i].keys.ConvKey {
+				dup := false
+				for _, k := range reads[i].altKeys {
+					if k.ConvKey == sc.keys.ConvKey {
+						dup = true
+						break
+					}
+				}
+				if !dup {
+					reads[i].altKeys = append(reads[i].altKeys, stream.KeySet{PublicKey: sc.address, ConvKey: sc.keys.ConvKey})
+				}
+			}
+			return
+		}
+		byAddr[sc.address] = len(reads)
+		reads = append(reads, sc)
+	}
 	if sc, ok := s.chatScopeFor(channelID); ok {
-		out = append(out, sc)
+		addRead(sc)
 	}
 	s.mu.Lock()
-	for _, sc := range s.chatPast[channelID] {
+	past := append([]planeScope(nil), s.chatPast[channelID]...)
+	meta, hasMeta := s.state.Channel[channelID]
+	s.mu.Unlock()
+	for _, sc := range past {
+		addRead(sc)
+	}
+	if hasMeta {
+		for _, plane := range community.PublishedHistory(meta) {
+			addRead(planeScope{
+				plane: community.PlaneChat, channel: channelID, hasChannel: true,
+				address: plane.Address,
+				keys:    stream.KeySet{PublicKey: plane.Address, ConvKey: plane.ConvKey},
+			})
+		}
+	}
+	out := append([]planeScope(nil), reads...)
+	// Writer addresses are read under every base read key; merge any address
+	// that already appeared in reads.
+	for _, sc := range s.writerChatScopesFor(channelID, reads) {
+		if i, ok := byAddr[sc.address]; ok {
+			out[i].altKeys = append(out[i].altKeys, sc.keys)
+			if len(sc.altKeys) > 0 {
+				out[i].altKeys = append(out[i].altKeys, sc.altKeys...)
+			}
+			continue
+		}
+		byAddr[sc.address] = len(out)
 		out = append(out, sc)
 	}
-	s.mu.Unlock()
-	out = append(out, s.writerChatScopes(channelID)...)
 	return out
 }
 
@@ -3467,7 +3579,7 @@ func (s *Session) subscribeGroup(ctx context.Context, g *liveGroup) {
 			if s.isFolded(wrap.ID) {
 				continue
 			}
-			opened, err := stream.OpenEvent(wrap, sc.keys)
+			opened, err := sc.open(wrap)
 			if err != nil {
 				continue
 			}

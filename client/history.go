@@ -8,7 +8,6 @@ import (
 	"github.com/nosuta/concord-go/pkg/community"
 	"github.com/nosuta/concord-go/pkg/ephemeral"
 	"github.com/nosuta/concord-go/pkg/store"
-	"github.com/nosuta/concord-go/pkg/stream"
 	"github.com/nosuta/concord-go/pkg/wire"
 	"github.com/nosuta/nostr"
 )
@@ -828,7 +827,7 @@ func (s *Session) BackfillChannelBefore(ctx context.Context, channelID [32]byte,
 			// permanently hides older messages. The cursor's own wrap is the one
 			// exception — it shares the cursor's second and is already stored.
 			isCursor := false
-			if opened, err := stream.OpenEvent(evt, sc.keys); err == nil {
+			if opened, err := sc.open(evt); err == nil {
 				isCursor = opened.Rumor.ID == before.ID
 				if err := s.ApplyOpened(ctx, community.PlaneChat, channelID, opened); err != nil {
 					s.emitError("chat", err)

@@ -17,6 +17,7 @@ var (
 	ErrInvalidID     = errors.New("ckdf: id must be exactly 32 bytes")
 	ErrInvalidSeed   = errors.New("ckdf: seed must be exactly 32 bytes")
 	ErrInvalidSecret = errors.New("ckdf: secret must not be empty")
+	ErrInvalidScalar = errors.New("ckdf: secret is not a valid secp256k1 scalar")
 	ErrInvalidLabel  = errors.New("ckdf: label must not be empty or contain NUL")
 	ErrExhausted     = errors.New("ckdf: scalar normalization exhausted 256 retries")
 )
@@ -152,6 +153,22 @@ type GroupKey struct {
 	SecretKey nostr.SecretKey
 	PublicKey nostr.PubKey
 	ConvKey   [32]byte
+}
+
+// GroupKeyFromSecret turns a raw group secret (already a scalar, not a seed to
+// derive from) into its key material. CORD-03 §2 published Channel history
+// carries such secrets directly.
+func GroupKeyFromSecret(secret []byte) (GroupKey, error) {
+	sk, ok := tryScalar(secret)
+	if !ok {
+		return GroupKey{}, ErrInvalidScalar
+	}
+	pk := sk.Public()
+	conv, err := nip44.GenerateConversationKey(pk, sk)
+	if err != nil {
+		return GroupKey{}, err
+	}
+	return GroupKey{SecretKey: sk, PublicKey: pk, ConvKey: conv}, nil
 }
 
 func NewGroupKey(label string, secret []byte, id []byte, epoch *uint64) (GroupKey, error) {

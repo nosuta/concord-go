@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"encoding/hex"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -160,8 +161,16 @@ func TestSendDirectInviteRoundTrip(t *testing.T) {
 	go func() { runErr <- c.RunDm(ctx, recipient) }()
 	pool.waitForSubscribers(t, 1)
 
-	if err := session.SendDirectInvite(ctx, recipient, InviteOptions{}, c.Now()); err != nil {
+	if err := session.SendDirectInvite(ctx, recipient, InviteOptions{
+		RelayHints: []string{"wss://hint.example"},
+	}, c.Now()); err != nil {
 		t.Fatalf("SendDirectInvite: %v", err)
+	}
+	if !pool.publishedTo("wss://recipient-dm.example") {
+		t.Fatal("direct invite not delivered to the advertised DM relay")
+	}
+	if pool.publishedTo("wss://hint.example") {
+		t.Fatal("advertised DM relay should win over the nprofile relay hint")
 	}
 	sent, err := c.SentDirectInvites(ctx, owner)
 	if err != nil {
@@ -202,6 +211,50 @@ func TestSendDirectInviteRoundTrip(t *testing.T) {
 	}
 	cancel()
 	<-runErr
+}
+
+// TestSendDirectInviteFallsBackToRelayHints covers a brand-new recipient that
+// has not published kind 10050 or NIP-65 yet: the sender uses the relay hints
+// from their nprofile code, normalizing malformed entries away. Without any
+// hints the send still fails closed.
+func TestSendDirectInviteFallsBackToRelayHints(t *testing.T) {
+	ctx := context.Background()
+	pool := newFakePool()
+	mem := store.NewMemStore()
+	t.Cleanup(func() { _ = mem.Close() })
+	c, err := New(Config{Pool: pool, Store: mem, Relays: []string{"wss://relay.example"}})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	ownerSk := nostr.Generate()
+	owner, err := c.AddAccount(ownerSk)
+	if err != nil {
+		t.Fatalf("add owner: %v", err)
+	}
+	recipientSk := nostr.Generate()
+	recipient, err := c.AddAccount(recipientSk)
+	if err != nil {
+		t.Fatalf("add recipient: %v", err)
+	}
+	session, err := c.CreateCommunity(owner, CommunityOptions{})
+	if err != nil {
+		t.Fatalf("create: %v", err)
+	}
+
+	if err := session.SendDirectInvite(ctx, recipient, InviteOptions{}, c.Now()); !errors.Is(err, ErrPeerNoDmRelays) {
+		t.Fatalf("SendDirectInvite without relay lists or hints = %v, want ErrPeerNoDmRelays", err)
+	}
+	if err := session.SendDirectInvite(ctx, recipient, InviteOptions{
+		RelayHints: []string{"not a relay", " wss://hint.example ", "wss://hint.example"},
+	}, c.Now()); err != nil {
+		t.Fatalf("SendDirectInvite with relay hints: %v", err)
+	}
+	if !pool.publishedTo("wss://hint.example") {
+		t.Fatal("direct invite not delivered to the nprofile relay hint")
+	}
+	if pool.publishedTo("not a relay") {
+		t.Fatal("malformed relay hint was not filtered")
+	}
 }
 
 // TestDirectInviteReceivedAndJoined covers CORD-05 §6: a Direct Invite

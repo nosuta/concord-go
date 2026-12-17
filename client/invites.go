@@ -27,6 +27,11 @@ type InviteOptions struct {
 	// not hand out private channel keys unless the creator chose to. Public
 	// channels derive from the community root and need no keys.
 	Channels [][32]byte
+	// RelayHints are the NIP-19 nprofile relay hints a Direct Invite recipient
+	// forwarded. SendDirectInvite falls back to them when the recipient has not
+	// advertised a kind-10050 DM list or NIP-65 read list yet (a brand-new
+	// account). CreateInvite ignores this field.
+	RelayHints []string
 }
 
 // Invite is a created invite link. LinkSigner must be retained to revoke the
@@ -125,7 +130,9 @@ func (s *Session) CreateInvite(ctx context.Context, opts InviteOptions, at wire.
 // SendDirectInvite giftwraps the community's invite bundle straight to
 // recipient as a CORD-05 §6 Direct Invite. Unlike CreateInvite it publishes no
 // addressable bundle and never flips the community Public; delivery targets the
-// recipient's kind-10050 DM relays, then their NIP-65 read relays.
+// recipient's kind-10050 DM relays, then their NIP-65 read relays, then the
+// NIP-19 nprofile relay hints the caller forwarded when no advertised list is
+// reachable yet.
 func (s *Session) SendDirectInvite(ctx context.Context, recipient nostr.PubKey, opts InviteOptions, at wire.Millis) error {
 	if s.client.cfg.Pool == nil {
 		return ErrNoPool
@@ -149,7 +156,7 @@ func (s *Session) SendDirectInvite(ctx context.Context, recipient nostr.PubKey, 
 	if err != nil {
 		return err
 	}
-	relays := s.client.directInviteRelays(ctx, recipient)
+	relays := s.client.directInviteRelays(ctx, recipient, opts.RelayHints)
 	if len(relays) == 0 {
 		return ErrPeerNoDmRelays
 	}

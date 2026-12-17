@@ -478,19 +478,19 @@ func (c *Client) dmPeerRelays(ctx context.Context, peer nostr.PubKey) ([]string,
 }
 
 // directInviteRelays resolves where to deliver a CORD-05 §6 Direct Invite: the
-// recipient's kind-10050 DM relays, then their NIP-65 read relays, then the
-// NIP-19 nprofile relay hints. Unlike DM delivery it allows the NIP-65
-// fallback, as the spec specifies, and the hints let a brand-new account that
-// has not published any relay list yet receive its first invite.
+// recipient's kind-10050 DM relays, then their NIP-65 read relays. Unlike DM
+// delivery it allows the NIP-65 fallback, as the spec specifies. The NIP-19
+// nprofile relay hints widen only the query relay set used to discover those
+// lists; they are never addressed as delivery targets themselves.
 func (c *Client) directInviteRelays(ctx context.Context, recipient nostr.PubKey, hints []string) []string {
-	via := mergeRelays(c.cfg.Relays, c.cfg.ReadRelays, c.cfg.DmRelays)
+	via := mergeRelays(c.cfg.Relays, c.cfg.ReadRelays, c.cfg.DmRelays, normalizeRelaySet(hints))
 	if list := c.dmRelayListFrom(ctx, via, recipient); len(list) > 0 {
 		return list
 	}
 	if read, _, err := c.relayListFrom(ctx, via, recipient); err == nil && len(read) > 0 {
 		return read
 	}
-	return normalizeRelaySet(hints)
+	return nil
 }
 
 // dmRelayListFrom fetches the newest valid kind-10050 event authored by account

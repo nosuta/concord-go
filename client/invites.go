@@ -28,9 +28,9 @@ type InviteOptions struct {
 	// channels derive from the community root and need no keys.
 	Channels [][32]byte
 	// RelayHints are the NIP-19 nprofile relay hints a Direct Invite recipient
-	// forwarded. SendDirectInvite falls back to them when the recipient has not
-	// advertised a kind-10050 DM list or NIP-65 read list yet (a brand-new
-	// account). CreateInvite ignores this field.
+	// forwarded. SendDirectInvite queries them for the recipient's advertised
+	// kind-10050 DM list and NIP-65 read list without treating them as delivery
+	// targets. CreateInvite ignores this field.
 	RelayHints []string
 }
 
@@ -130,9 +130,9 @@ func (s *Session) CreateInvite(ctx context.Context, opts InviteOptions, at wire.
 // SendDirectInvite giftwraps the community's invite bundle straight to
 // recipient as a CORD-05 §6 Direct Invite. Unlike CreateInvite it publishes no
 // addressable bundle and never flips the community Public; delivery targets the
-// recipient's kind-10050 DM relays, then their NIP-65 read relays, then the
-// NIP-19 nprofile relay hints the caller forwarded when no advertised list is
-// reachable yet.
+// recipient's kind-10050 DM relays, then their NIP-65 read relays. NIP-19
+// nprofile relay hints are used only to discover those lists, never as
+// delivery targets themselves.
 func (s *Session) SendDirectInvite(ctx context.Context, recipient nostr.PubKey, opts InviteOptions, at wire.Millis) error {
 	if s.client.cfg.Pool == nil {
 		return ErrNoPool

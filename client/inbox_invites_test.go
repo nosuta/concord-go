@@ -213,11 +213,12 @@ func TestSendDirectInviteRoundTrip(t *testing.T) {
 	<-runErr
 }
 
-// TestSendDirectInviteFallsBackToRelayHints covers a brand-new recipient that
-// has not published kind 10050 or NIP-65 yet: the sender uses the relay hints
-// from their nprofile code, normalizing malformed entries away. Without any
-// hints the send still fails closed.
-func TestSendDirectInviteFallsBackToRelayHints(t *testing.T) {
+// TestSendDirectInviteUsesHintsForDiscovery covers a brand-new recipient:
+// nprofile relay hints widen the query set for the recipient's advertised
+// kind-10050/NIP-65 lists, but are never used as delivery targets. With no
+// advertised list the send still fails closed instead of publishing the
+// giftwrap to an Outbox hint.
+func TestSendDirectInviteUsesHintsForDiscovery(t *testing.T) {
 	ctx := context.Background()
 	pool := newFakePool()
 	mem := store.NewMemStore()
@@ -240,20 +241,43 @@ func TestSendDirectInviteFallsBackToRelayHints(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
+	hints := InviteOptions{
+		RelayHints: []string{"not a relay", " wss://recipient-outbox.example ", "wss://recipient-outbox.example"},
+	}
 
 	if err := session.SendDirectInvite(ctx, recipient, InviteOptions{}, c.Now()); !errors.Is(err, ErrPeerNoDmRelays) {
-		t.Fatalf("SendDirectInvite without relay lists or hints = %v, want ErrPeerNoDmRelays", err)
+		t.Fatalf("SendDirectInvite without relay lists = %v, want ErrPeerNoDmRelays", err)
 	}
-	if err := session.SendDirectInvite(ctx, recipient, InviteOptions{
-		RelayHints: []string{"not a relay", " wss://hint.example ", "wss://hint.example"},
-	}, c.Now()); err != nil {
-		t.Fatalf("SendDirectInvite with relay hints: %v", err)
+	if err := session.SendDirectInvite(ctx, recipient, hints, c.Now()); !errors.Is(err, ErrPeerNoDmRelays) {
+		t.Fatalf("SendDirectInvite with hints but no advertised list = %v, want ErrPeerNoDmRelays", err)
 	}
-	if !pool.publishedTo("wss://hint.example") {
-		t.Fatal("direct invite not delivered to the nprofile relay hint")
+	if pool.publishedTo("wss://recipient-outbox.example") || pool.publishedTo("not a relay") {
+		t.Fatal("direct invite was published to a relay hint instead of a resolved DM relay")
 	}
-	if pool.publishedTo("not a relay") {
-		t.Fatal("malformed relay hint was not filtered")
+
+	// Once the recipient advertises kind-10050, the sender discovers it via
+	// the Outbox hint and delivers only to the DM relay.
+	list := nostr.Event{
+		Kind:      dm.KindDMRelayList,
+		PubKey:    recipient,
+		CreatedAt: 1_000,
+		Tags:      nostr.Tags{{"relay", "wss://recipient-dm.example"}},
+	}
+	if err := list.Sign(recipientSk); err != nil {
+		t.Fatalf("sign relay list: %v", err)
+	}
+	pool.store(list)
+	if err := session.SendDirectInvite(ctx, recipient, hints, c.Now()); err != nil {
+		t.Fatalf("SendDirectInvite with discovery hints: %v", err)
+	}
+	if !pool.fetchedFrom("wss://recipient-outbox.example") {
+		t.Fatal("nprofile relay hint was not used to query the recipient's relay lists")
+	}
+	if !pool.publishedTo("wss://recipient-dm.example") {
+		t.Fatal("direct invite not delivered to the resolved DM relay")
+	}
+	if pool.publishedTo("wss://recipient-outbox.example") || pool.publishedTo("not a relay") {
+		t.Fatal("direct invite was published to a relay hint instead of the DM relay")
 	}
 }
 

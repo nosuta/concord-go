@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"sync"
 	"time"
@@ -385,29 +386,60 @@ func (c *Client) publishEventToAll(ctx context.Context, relays []string, ev nost
 	}
 	results := c.cfg.Pool.PublishMany(ctx, relays, ev)
 	var errs []error
-	accepted := false
+	accepted := 0
 	for {
 		select {
 		case <-ctx.Done():
-			if accepted {
+			ctxErr := ctx.Err()
+			if accepted > 0 {
+				// At least one relay accepted, so the edit succeeded even
+				// though a slower relay did not answer before the deadline.
+				log.Printf(
+					"concord: publish kind=%d id=%s relays=%d accepted=%d timed_out_with_partial_errors=%v ctx_err=%v",
+					ev.Kind, ev.ID.Hex(), len(relays), accepted, errors.Join(errs...), ctxErr,
+				)
 				return nil
 			}
-			return errors.Join(append(errs, ctx.Err())...)
+			err := errors.Join(append(errs, ctxErr)...)
+			log.Printf(
+				"concord: publish kind=%d id=%s relays=%d failed before any acceptance: %v",
+				ev.Kind, ev.ID.Hex(), len(relays), err,
+			)
+			return err
 		case result, ok := <-results:
 			if !ok {
-				if accepted {
+				if accepted > 0 {
+					log.Printf(
+						"concord: publish kind=%d id=%s relays=%d accepted=%d success=%t partial_errors=%v",
+						ev.Kind, ev.ID.Hex(), len(relays), accepted, true, errors.Join(errs...),
+					)
 					return nil
 				}
 				if len(errs) == 0 {
-					return errors.New("client: no relay accepted the event")
+					err := errors.New("client: no relay accepted the event")
+					log.Printf(
+						"concord: publish kind=%d id=%s relays=%d failed: %v",
+						ev.Kind, ev.ID.Hex(), len(relays), err,
+					)
+					return err
 				}
-				return errors.Join(errs...)
+				err := errors.Join(errs...)
+				log.Printf(
+					"concord: publish kind=%d id=%s relays=%d rejected by all: %v",
+					ev.Kind, ev.ID.Hex(), len(relays), err,
+				)
+				return err
 			}
 			if result.Error == nil {
-				accepted = true
+				accepted++
 				continue
 			}
-			errs = append(errs, fmt.Errorf("client: publish to %s: %w", result.RelayURL, result.Error))
+			err := fmt.Errorf("client: publish to %s: %w", result.RelayURL, result.Error)
+			errs = append(errs, err)
+			log.Printf(
+				"concord: publish kind=%d id=%s relay=%s error=%v",
+				ev.Kind, ev.ID.Hex(), result.RelayURL, result.Error,
+			)
 		}
 	}
 }

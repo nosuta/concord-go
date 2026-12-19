@@ -106,6 +106,61 @@ func TestFetchNaddrUsesHintsAndRefusesWithout(t *testing.T) {
 	}
 }
 
+func TestFetchNaddrWithRelaysUsesCommunityContext(t *testing.T) {
+	ctx := context.Background()
+	pool := newFakePool()
+	mem := store.NewMemStore()
+	t.Cleanup(func() { _ = mem.Close() })
+	c, err := New(Config{
+		Pool:   pool,
+		Store:  mem,
+		Relays: []string{"wss://configured.example"},
+	})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	author, _ := c.AddAccount(nostr.SecretKey{7})
+
+	pack := nostr.Event{
+		Kind:      KindEmojiSet,
+		PubKey:    author,
+		CreatedAt: 1_700_000_000,
+		Tags: nostr.Tags{
+			{"d", "cats"},
+			{"emoji", "cat", "https://example.com/cat.png"},
+		},
+	}
+	if err := pack.Sign(nostr.SecretKey{7}); err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+	pool.store(pack)
+
+	naddr := nip19.EncodeNaddr(author, KindEmojiSet, "cats", []string{"wss://stale.example"})
+	got, err := c.FetchNaddrWithRelays(ctx, naddr, []string{"wss://community.example"}, nostr.SubscriptionOptions{})
+	if err != nil {
+		t.Fatalf("fetch with community relays: %v", err)
+	}
+	if got.ID != pack.ID {
+		t.Fatalf("fetched wrong event")
+	}
+	if !pool.fetchedFrom("wss://stale.example") || !pool.fetchedFrom("wss://community.example") {
+		t.Fatalf("fetch did not query both the naddr hint and the community relay")
+	}
+	if pool.fetchedFrom("wss://configured.example") {
+		t.Fatalf("context fetch leaked into the configured relays")
+	}
+
+	// Community context can also resolve a hintless coordinate, while the
+	// hints-only API still refuses it.
+	noHints := nip19.EncodeNaddr(author, KindEmojiSet, "cats", nil)
+	if _, err := c.FetchNaddr(ctx, noHints, nostr.SubscriptionOptions{}); !errors.Is(err, ErrNoRelayHints) {
+		t.Fatalf("hints-only fetch = %v, want ErrNoRelayHints", err)
+	}
+	if _, err := c.FetchNaddrWithRelays(ctx, noHints, []string{"wss://community.example"}, nostr.SubscriptionOptions{}); err != nil {
+		t.Fatalf("context fetch without naddr hints: %v", err)
+	}
+}
+
 func TestFetchNaddrMatchesAddressableDTag(t *testing.T) {
 	ctx := context.Background()
 	pool := newFakePool()

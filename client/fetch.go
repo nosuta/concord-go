@@ -116,6 +116,19 @@ func (c *Client) ResolveLink(ctx context.Context, link string, opts nostr.Subscr
 // to addressable kinds, so a replaceable coordinate (kind 0/3/10xxx) matches
 // too.
 func (c *Client) FetchNaddr(ctx context.Context, naddr string, opts nostr.SubscriptionOptions) (nostr.Event, error) {
+	return c.FetchNaddrWithRelays(ctx, naddr, nil, opts)
+}
+
+// FetchNaddrWithRelays fetches the newest event at the naddr coordinate from
+// the naddr's relay hints plus extraRelays supplied by the caller's context
+// (for example the relays of the community whose chat carried the reference),
+// so a pack whose naddr hints are stale still resolves where it was posted.
+// Like FetchNaddr it never falls back to the client's configured relays: the
+// extra set is a bounded, caller-chosen context set, not every relay the client
+// knows (GUI-58). A coordinate with neither hints nor extraRelays is refused
+// with ErrNoRelayHints. The `d` tag is applied only to addressable kinds, so a
+// replaceable coordinate (kind 0/3/10xxx) matches too.
+func (c *Client) FetchNaddrWithRelays(ctx context.Context, naddr string, extraRelays []string, opts nostr.SubscriptionOptions) (nostr.Event, error) {
 	if c.cfg.Pool == nil {
 		return nostr.Event{}, ErrNoPool
 	}
@@ -130,7 +143,8 @@ func (c *Client) FetchNaddr(ctx context.Context, naddr string, opts nostr.Subscr
 	if !ok {
 		return nostr.Event{}, fmt.Errorf("%w: not an naddr pointer", ErrReference)
 	}
-	if len(pointer.Relays) == 0 {
+	relays := mergeRelays(pointer.Relays, extraRelays)
+	if len(relays) == 0 {
 		return nostr.Event{}, ErrNoRelayHints
 	}
 	filter := nostr.Filter{
@@ -140,7 +154,7 @@ func (c *Client) FetchNaddr(ctx context.Context, naddr string, opts nostr.Subscr
 	if pointer.Kind >= 30000 && pointer.Kind < 40000 {
 		filter.Tags = nostr.TagMap{"d": {pointer.Identifier}}
 	}
-	return c.fetchNewest(ctx, pointer.Relays, filter, opts)
+	return c.fetchNewest(ctx, relays, filter, opts)
 }
 
 // PreviewInvite resolves a shareable invite link into its open bundle, fetching

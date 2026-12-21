@@ -140,10 +140,13 @@ func (c *Client) SendDm(ctx context.Context, account, peer nostr.PubKey, text st
 	return stored, nil
 }
 
-// RunDm subscribes to the account's DM gift wraps and records each opened
-// message until ctx is cancelled. Only one subscription may run per account.
-// Messages that are not addressed to account, or that fail to decrypt, are
-// ignored.
+// RunDm subscribes to the account's DM gift wraps on its own DM relays and on
+// the relays of its joined communities, and records each opened message until
+// ctx is cancelled. Community relays are included so Direct Invites (and DMs)
+// delivered through the sender's community-relay fallback still arrive when the
+// account has no working kind-10050 DM relay of its own. Only one subscription
+// may run per account. Messages that are not addressed to account, or that
+// fail to decrypt, are ignored.
 func (c *Client) RunDm(ctx context.Context, account nostr.PubKey) error {
 	if c.cfg.Pool == nil {
 		return ErrNoPool
@@ -155,7 +158,7 @@ func (c *Client) RunDm(ctx context.Context, account nostr.PubKey) error {
 	if c.isClosed() {
 		return ErrClosed
 	}
-	relays := c.dmOwnRelays(ctx, account)
+	relays := mergeRelays(c.dmOwnRelays(ctx, account), c.sessionRelays(account))
 	if len(relays) == 0 {
 		return ErrNoDmRelays
 	}
@@ -478,19 +481,24 @@ func (c *Client) dmPeerRelays(ctx context.Context, peer nostr.PubKey) ([]string,
 }
 
 // directInviteRelays resolves where to deliver a CORD-05 §6 Direct Invite: the
-// recipient's kind-10050 DM relays, then their NIP-65 read relays. Unlike DM
-// delivery it allows the NIP-65 fallback, as the spec specifies. The NIP-19
-// nprofile relay hints widen only the query relay set used to discover those
-// lists; they are never addressed as delivery targets themselves.
-func (c *Client) directInviteRelays(ctx context.Context, recipient nostr.PubKey, hints []string) []string {
-	via := mergeRelays(c.cfg.Relays, c.cfg.ReadRelays, c.cfg.DmRelays, normalizeRelaySet(hints))
+// recipient's kind-10050 DM relays, then their NIP-65 read relays, then the
+// relays of the sender's joined communities. Unlike DM delivery it allows the
+// NIP-65 fallback, as the spec specifies. Community relays are both a last
+// fallback target and a retry set when the advertised DM relays fail: public
+// NIP-17 relays are unreliable and may keep a recipient's stale kind-10050 list
+// on the network after the relay itself is gone. The NIP-19 nprofile relay
+// hints widen only the query relay set used to discover the recipient's lists;
+// they are never addressed as delivery targets themselves.
+func (c *Client) directInviteRelays(ctx context.Context, account, recipient nostr.PubKey, hints []string) (primary, fallback []string) {
+	communities := c.sessionRelays(account)
+	via := mergeRelays(c.cfg.Relays, c.cfg.ReadRelays, c.cfg.DmRelays, communities, normalizeRelaySet(hints))
 	if list := c.dmRelayListFrom(ctx, via, recipient); len(list) > 0 {
-		return list
+		return list, communities
 	}
 	if read, _, err := c.relayListFrom(ctx, via, recipient); err == nil && len(read) > 0 {
-		return read
+		return read, communities
 	}
-	return nil
+	return communities, nil
 }
 
 // dmRelayListFrom fetches the newest valid kind-10050 event authored by account

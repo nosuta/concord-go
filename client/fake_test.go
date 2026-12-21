@@ -19,6 +19,9 @@ type fakePool struct {
 	stored     []nostr.Event
 	published  []nostr.Event
 	publishErr error
+	// publishErrByURL fails only the named relay URLs, leaving the rest of a
+	// multi-relay publish (and the community/DM fallback paths) working.
+	publishErrByURL map[string]error
 	// publishURLs, fetchURLs, and subscribeURLs record the relay sets each call
 	// was given, so tests can assert outbox/inbox/DM relay routing (GUI-11).
 	publishURLs   [][]string
@@ -58,16 +61,38 @@ func (p *fakePool) PublishMany(_ context.Context, urls []string, evt nostr.Event
 	p.mu.Lock()
 	p.published = append(p.published, evt)
 	p.publishURLs = append(p.publishURLs, append([]string(nil), urls...))
-	if p.publishErr == nil {
+	globalErr := p.publishErr
+	out := make(chan nostr.PublishResult, len(urls)+1)
+	if len(p.publishErrByURL) > 0 {
+		accepted := 0
+		for _, url := range urls {
+			relayErr := p.publishErrByURL[url]
+			if relayErr == nil {
+				relayErr = globalErr
+			}
+			if relayErr == nil {
+				accepted++
+			}
+			out <- nostr.PublishResult{Error: relayErr, RelayURL: url}
+		}
+		if accepted > 0 {
+			p.stored = append(p.stored, evt)
+		}
+		p.mu.Unlock()
+		if accepted > 0 {
+			p.emit(evt)
+		}
+		close(out)
+		return out
+	}
+	if globalErr == nil {
 		p.stored = append(p.stored, evt)
 	}
-	err := p.publishErr
 	p.mu.Unlock()
-	if err == nil {
+	if globalErr == nil {
 		p.emit(evt)
 	}
-	out := make(chan nostr.PublishResult, 1)
-	out <- nostr.PublishResult{Error: err, RelayURL: "ws://fake"}
+	out <- nostr.PublishResult{Error: globalErr, RelayURL: "ws://fake"}
 	close(out)
 	return out
 }
@@ -77,6 +102,16 @@ func (p *fakePool) PublishMany(_ context.Context, urls []string, evt nostr.Event
 func (p *fakePool) failPublishes(err error) {
 	p.mu.Lock()
 	p.publishErr = err
+	p.mu.Unlock()
+}
+
+// failPublishesTo makes only publish calls targeting url fail.
+func (p *fakePool) failPublishesTo(url string, err error) {
+	p.mu.Lock()
+	if p.publishErrByURL == nil {
+		p.publishErrByURL = map[string]error{}
+	}
+	p.publishErrByURL[url] = err
 	p.mu.Unlock()
 }
 
@@ -224,16 +259,22 @@ func (p *fakePool) publishedCount() int {
 
 // publishedTo reports whether any publish call targeted the given relay URL.
 func (p *fakePool) publishedTo(relay string) bool {
+	return p.publishedCallCountTo(relay) > 0
+}
+
+// publishedCallCountTo reports how many publish calls targeted relay.
+func (p *fakePool) publishedCallCountTo(relay string) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	count := 0
 	for _, urls := range p.publishURLs {
 		for _, url := range urls {
 			if url == relay {
-				return true
+				count++
 			}
 		}
 	}
-	return false
+	return count
 }
 
 // fetchedFrom reports whether any fetch call queried the given relay URL.

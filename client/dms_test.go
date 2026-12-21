@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/nosuta/concord-go/pkg/dm"
 	"github.com/nosuta/concord-go/pkg/store"
@@ -300,6 +301,77 @@ func TestRunDmUsesDmRelays(t *testing.T) {
 	if pool.subscribedTo("wss://inbox.example") || pool.subscribedTo("wss://outbox.example") {
 		t.Fatal("DM subscription leaked to the Inbox/Outbox relay sets")
 	}
+}
+
+// TestRunDmSubscribesCommunityRelays covers the receive-side companion to the
+// Direct Invite community-relay fallback: an account with no DM relay of its
+// own still receives a direct invite on the relays of a joined community.
+func TestRunDmSubscribesCommunityRelays(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	pool := newFakePool()
+	mem := store.NewMemStore()
+	t.Cleanup(func() { _ = mem.Close() })
+
+	c, err := New(Config{
+		Pool:   pool,
+		Store:  mem,
+		Relays: []string{"wss://config.example"},
+	})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	recipientSk := nostr.Generate()
+	recipient, err := c.AddAccount(recipientSk)
+	if err != nil {
+		t.Fatalf("add recipient: %v", err)
+	}
+	if _, err := c.CreateCommunity(recipient, CommunityOptions{Relays: []string{"wss://community.example"}}); err != nil {
+		t.Fatalf("create recipient community: %v", err)
+	}
+	senderSk := nostr.Generate()
+	sender, err := c.AddAccount(senderSk)
+	if err != nil {
+		t.Fatalf("add sender: %v", err)
+	}
+	senderSession, err := c.CreateCommunity(sender, CommunityOptions{Relays: []string{"wss://community.example"}})
+	if err != nil {
+		t.Fatalf("create sender community: %v", err)
+	}
+
+	runErr := make(chan error, 1)
+	go func() { runErr <- c.RunDm(ctx, recipient) }()
+	pool.waitForSubscribers(t, 1)
+	if !pool.subscribedTo("wss://community.example") {
+		t.Fatal("DM subscription did not target the joined community relay")
+	}
+	if pool.subscribedTo("wss://config.example") {
+		t.Fatal("DM subscription used the configured relay instead of a joined community relay")
+	}
+
+	if err := senderSession.SendDirectInvite(ctx, recipient, InviteOptions{}, c.Now()); err != nil {
+		t.Fatalf("SendDirectInvite: %v", err)
+	}
+	if !pool.publishedTo("wss://community.example") {
+		t.Fatal("direct invite was not published to the shared community relay")
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		invites, err := c.ReceivedInvites(ctx, recipient)
+		if err != nil {
+			t.Fatalf("ReceivedInvites: %v", err)
+		}
+		if len(invites) == 1 {
+			if invites[0].Kind != InviteKindDirect || invites[0].From != sender {
+				t.Fatalf("received invite = %+v", invites[0])
+			}
+			cancel()
+			<-runErr
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("direct invite delivered to the community relay was not received")
 }
 
 // TestDmRequestMuteBlock covers the P3 conversation flags: an incoming-only

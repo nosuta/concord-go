@@ -130,9 +130,9 @@ func (s *Session) CreateInvite(ctx context.Context, opts InviteOptions, at wire.
 // SendDirectInvite giftwraps the community's invite bundle straight to
 // recipient as a CORD-05 §6 Direct Invite. Unlike CreateInvite it publishes no
 // addressable bundle and never flips the community Public; delivery targets the
-// recipient's kind-10050 DM relays, then their NIP-65 read relays. NIP-19
-// nprofile relay hints are used only to discover those lists, never as
-// delivery targets themselves.
+// recipient's kind-10050 DM relays, then their NIP-65 read relays, then the
+// relays of the sender's joined communities. NIP-19 nprofile relay hints are
+// used only to discover those lists, never as delivery targets themselves.
 func (s *Session) SendDirectInvite(ctx context.Context, recipient nostr.PubKey, opts InviteOptions, at wire.Millis) error {
 	if s.client.cfg.Pool == nil {
 		return ErrNoPool
@@ -156,12 +156,17 @@ func (s *Session) SendDirectInvite(ctx context.Context, recipient nostr.PubKey, 
 	if err != nil {
 		return err
 	}
-	relays := s.client.directInviteRelays(ctx, recipient, opts.RelayHints)
+	relays, fallback := s.client.directInviteRelays(ctx, s.account, recipient, opts.RelayHints)
 	if len(relays) == 0 {
 		return ErrPeerNoDmRelays
 	}
 	if err := s.client.publishEventBestEffort(ctx, relays, wrap); err != nil {
-		return err
+		if len(fallback) == 0 {
+			return err
+		}
+		if fallbackErr := s.client.publishEventBestEffort(ctx, fallback, wrap); fallbackErr != nil {
+			return errors.Join(err, fallbackErr)
+		}
 	}
 	atMillis := at
 	if atMillis == 0 {

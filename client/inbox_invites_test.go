@@ -172,6 +172,9 @@ func TestSendDirectInviteRoundTrip(t *testing.T) {
 	if pool.publishedTo("wss://hint.example") {
 		t.Fatal("advertised DM relay should win over the nprofile relay hint")
 	}
+	if pool.publishedTo("wss://relay.example") {
+		t.Fatal("community fallback was used when the advertised DM relay accepted")
+	}
 	sent, err := c.SentDirectInvites(ctx, owner)
 	if err != nil {
 		t.Fatalf("SentDirectInvites: %v", err)
@@ -216,14 +219,14 @@ func TestSendDirectInviteRoundTrip(t *testing.T) {
 // TestSendDirectInviteUsesHintsForDiscovery covers a brand-new recipient:
 // nprofile relay hints widen the query set for the recipient's advertised
 // kind-10050/NIP-65 lists, but are never used as delivery targets. With no
-// advertised list the send still fails closed instead of publishing the
-// giftwrap to an Outbox hint.
+// advertised list and no joined community relay the send still fails closed
+// instead of publishing the giftwrap to an Outbox hint.
 func TestSendDirectInviteUsesHintsForDiscovery(t *testing.T) {
 	ctx := context.Background()
 	pool := newFakePool()
 	mem := store.NewMemStore()
 	t.Cleanup(func() { _ = mem.Close() })
-	c, err := New(Config{Pool: pool, Store: mem, Relays: []string{"wss://relay.example"}})
+	c, err := New(Config{Pool: pool, Store: mem})
 	if err != nil {
 		t.Fatalf("new client: %v", err)
 	}
@@ -278,6 +281,127 @@ func TestSendDirectInviteUsesHintsForDiscovery(t *testing.T) {
 	}
 	if pool.publishedTo("wss://recipient-outbox.example") || pool.publishedTo("not a relay") {
 		t.Fatal("direct invite was published to a relay hint instead of the DM relay")
+	}
+}
+
+// TestSendDirectInviteFallsBackToJoinedCommunityRelays covers a recipient with
+// no advertised kind-10050 or NIP-65 list: the invite goes to the relays of
+// the sender's joined communities instead of failing closed. Relays of another
+// account's communities must not be used.
+func TestSendDirectInviteFallsBackToJoinedCommunityRelays(t *testing.T) {
+	ctx := context.Background()
+	pool := newFakePool()
+	mem := store.NewMemStore()
+	t.Cleanup(func() { _ = mem.Close() })
+	c, err := New(Config{
+		Pool:   pool,
+		Store:  mem,
+		Relays: []string{"wss://config.example"},
+	})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	ownerSk := nostr.Generate()
+	owner, err := c.AddAccount(ownerSk)
+	if err != nil {
+		t.Fatalf("add owner: %v", err)
+	}
+	otherSk := nostr.Generate()
+	other, err := c.AddAccount(otherSk)
+	if err != nil {
+		t.Fatalf("add other: %v", err)
+	}
+	if _, err := c.CreateCommunity(other, CommunityOptions{Relays: []string{"wss://other-account.example"}}); err != nil {
+		t.Fatalf("create other community: %v", err)
+	}
+	first, err := c.CreateCommunity(owner, CommunityOptions{Relays: []string{"wss://community-a.example"}})
+	if err != nil {
+		t.Fatalf("create first community: %v", err)
+	}
+	if _, err := c.CreateCommunity(owner, CommunityOptions{Relays: []string{"wss://community-b.example"}}); err != nil {
+		t.Fatalf("create second community: %v", err)
+	}
+	recipient := nostr.Generate().Public()
+
+	if err := first.SendDirectInvite(ctx, recipient, InviteOptions{}, c.Now()); err != nil {
+		t.Fatalf("SendDirectInvite: %v", err)
+	}
+	for _, relay := range []string{"wss://community-a.example", "wss://community-b.example"} {
+		if !pool.publishedTo(relay) {
+			t.Fatalf("direct invite was not published to joined community relay %s", relay)
+		}
+		if !pool.fetchedFrom(relay) {
+			t.Fatalf("recipient relay lists were not queried via joined community relay %s", relay)
+		}
+	}
+	if pool.publishedTo("wss://other-account.example") {
+		t.Fatal("direct invite used another account's community relay")
+	}
+	if pool.publishedTo("wss://config.example") {
+		t.Fatal("direct invite used the configured relay instead of a joined community relay")
+	}
+	sent, err := c.SentDirectInvites(ctx, owner)
+	if err != nil {
+		t.Fatalf("SentDirectInvites: %v", err)
+	}
+	if len(sent) != 1 || sent[0].Recipient != recipient {
+		t.Fatalf("sent direct invites = %+v", sent)
+	}
+}
+
+// TestSendDirectInviteRetriesJoinedCommunityRelays covers a recipient whose
+// stale kind-10050 list points at a dead relay: delivery fails there and is
+// retried once against the relays of the sender's joined communities.
+func TestSendDirectInviteRetriesJoinedCommunityRelays(t *testing.T) {
+	ctx := context.Background()
+	pool := newFakePool()
+	mem := store.NewMemStore()
+	t.Cleanup(func() { _ = mem.Close() })
+	c, err := New(Config{Pool: pool, Store: mem})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	ownerSk := nostr.Generate()
+	owner, err := c.AddAccount(ownerSk)
+	if err != nil {
+		t.Fatalf("add owner: %v", err)
+	}
+	recipientSk := nostr.Generate()
+	recipient, err := c.AddAccount(recipientSk)
+	if err != nil {
+		t.Fatalf("add recipient: %v", err)
+	}
+	list := nostr.Event{
+		Kind:      dm.KindDMRelayList,
+		PubKey:    recipient,
+		CreatedAt: 1_000,
+		Tags:      nostr.Tags{{"relay", "wss://dead-dm.example"}},
+	}
+	if err := list.Sign(recipientSk); err != nil {
+		t.Fatalf("sign relay list: %v", err)
+	}
+	pool.store(list)
+	session, err := c.CreateCommunity(owner, CommunityOptions{Relays: []string{"wss://community.example"}})
+	if err != nil {
+		t.Fatalf("create community: %v", err)
+	}
+	pool.failPublishesTo("wss://dead-dm.example", errors.New("relay closed"))
+
+	if err := session.SendDirectInvite(ctx, recipient, InviteOptions{}, c.Now()); err != nil {
+		t.Fatalf("SendDirectInvite: %v", err)
+	}
+	if got := pool.publishedCallCountTo("wss://dead-dm.example"); got != 1 {
+		t.Fatalf("dead DM relay publish calls = %d, want 1", got)
+	}
+	if got := pool.publishedCallCountTo("wss://community.example"); got != 1 {
+		t.Fatalf("community fallback publish calls = %d, want 1", got)
+	}
+	sent, err := c.SentDirectInvites(ctx, owner)
+	if err != nil {
+		t.Fatalf("SentDirectInvites: %v", err)
+	}
+	if len(sent) != 1 || sent[0].Recipient != recipient {
+		t.Fatalf("sent direct invites = %+v", sent)
 	}
 }
 

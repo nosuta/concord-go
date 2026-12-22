@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/nosuta/concord-go/pkg/community"
+	"github.com/nosuta/concord-go/pkg/join"
 	"github.com/nosuta/concord-go/pkg/wire"
 	"github.com/nosuta/nostr"
 )
@@ -204,6 +205,21 @@ type ProfilesEvent struct {
 }
 
 func (ProfilesEvent) isEvent() {}
+
+// JoinInboxEvent announces a fresh fold of a Community's CORD-09 Join Inbox
+// from the live RunJoinInbox subscription. View already reflects the current
+// Roster authority and Banlist when the event was produced; sensitive queue
+// data is only emitted to staff clients that hold control_root and review
+// authority.
+type JoinInboxEvent struct {
+	Account   nostr.PubKey
+	Community [32]byte
+	Epoch     uint64
+	Inbox     nostr.PubKey
+	View      join.InboxView
+}
+
+func (JoinInboxEvent) isEvent() {}
 
 // ReadyEvent announces that a session is open and its initial views have
 // been computed, so a frontend can render before traffic arrives.

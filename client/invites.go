@@ -140,6 +140,11 @@ func (s *Session) SendDirectInvite(ctx context.Context, recipient nostr.PubKey, 
 	if recipient == nostr.ZeroPK || recipient == s.account {
 		return invite.ErrDirectInvite
 	}
+	// CORD-09 §6: a Community client must not hand keys to an applicant whose
+	// npub stands on its folded Banlist (a key handoff cannot be retracted).
+	if s.isBanned(recipient) {
+		return ErrJoinRequestBanned
+	}
 	signer, ok := s.client.accountSigner(s.account)
 	if !ok {
 		return ErrNoAccount

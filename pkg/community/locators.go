@@ -45,6 +45,10 @@ const LabelChannelWriter = "concord/channel-writer"
 // (CORD-01 §Deletions).
 const LabelWrapOwner = "concord/wrap-owner"
 
+// LabelJoinInbox derives the CORD-09 Join Inbox keypair from the staff-held
+// control_root, bound to the community and its current root epoch.
+const LabelJoinInbox = "concord/join-inbox"
+
 // EveryoneLocator derives the @everyone coordinate (CORD-04 §2): the one
 // coordinate that holds @everyone alone, so a Role aimed at it names nothing.
 func EveryoneLocator(communityID [32]byte) [32]byte {

@@ -80,6 +80,22 @@ func (s *State) channelPermissions(member nostr.PubKey, channelID [32]byte, forc
 	return (server &^ OverwriteMask) | (p & OverwriteMask)
 }
 
+// CanReviewJoinRequests reports whether member is authorized to review CORD-09
+// Join Requests and publish Join Decisions: the owner always is, and a member
+// whose standing Roles carry CREATE_INVITE is (CORD-09 §4). The authority is
+// evaluated against the folded Roster as it stands, with no grandfathering; a
+// banned member is not authorized.
+func (s *State) CanReviewJoinRequests(member nostr.PubKey) bool {
+	if member == s.Access.Identity.Owner {
+		return true
+	}
+	if s.Bans.Banned(member) {
+		return false
+	}
+	_, perms := s.Roster.Rank(member)
+	return perms&PermCreateInvite == PermCreateInvite
+}
+
 // CanInChannel reports whether a member holds all the given bits in a
 // Channel (CORD-04 §8).
 func (s *State) CanInChannel(member nostr.PubKey, channelID [32]byte, bits uint64) bool {

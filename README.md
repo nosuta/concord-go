@@ -1,6 +1,6 @@
 # concord-go
 
-A Go implementation of the **Concord Protocol** (CORD-01..08) over Nostr.
+A Go implementation of the **Concord Protocol** (CORD-01..09) over Nostr.
 Concord is an end-to-end encrypted, relay-based community protocol: communities,
 channels, roles, invites, epoch rekeying, disappearing messages, media, and
 audio/video calls.
@@ -30,8 +30,8 @@ long-running work takes a `context.Context`. `client.Client` is the entry point.
 - **`cmd/concord-broker`** — blind CORD-07 SFU token broker.
 - **`av`** — separate Go module with a headless CORD-07 bot.
 
-Other packages implement invites, gift wrapping, DMs, disappearing messages,
-pins, typing indicators, and wire-format helpers.
+Other packages implement invites, join requests, gift wrapping, DMs,
+disappearing messages, pins, typing indicators, and wire-format helpers.
 
 ## Build and test
 

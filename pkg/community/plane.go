@@ -50,6 +50,41 @@ func (p PlaneKeys) KeySet() (stream.KeySet, error) {
 // ErrReadOnly reports a read-only plane view asked to write.
 var ErrReadOnly = errors.New("community: no write key held for plane")
 
+// ErrNoControlRoot reports an operation that needs the staff-held control_root
+// (for example deriving the CORD-09 Join Inbox) on an access view that does
+// not hold it, or on a legacy pre-split Community.
+var ErrNoControlRoot = errors.New("community: no control root held")
+
+// JoinInboxKeys derives the CORD-09 Join Inbox keypair for the Community's
+// current epoch (CORD-02 A.6, CORD-09 §2):
+//
+//	group_key("concord/join-inbox", control_root, community_id, root_epoch)
+//
+// The public key is advertised in the owner-signed Public Card; the secret
+// opens Join Request and Join Decision gift wraps. Every staff client holding
+// control_root can derive it without extra key delivery.
+func JoinInboxKeys(a Access) (PlaneKeys, error) {
+	if err := a.Identity.Validate(); err != nil {
+		return PlaneKeys{}, err
+	}
+	if a.Legacy || a.ControlRoot == nil {
+		return PlaneKeys{}, ErrNoControlRoot
+	}
+	keys, err := derive(LabelJoinInbox, *a.ControlRoot, a.Identity.ID, a.RootEpoch)
+	if err != nil {
+		return PlaneKeys{}, err
+	}
+	if keys.PublicKey != nostr.ZeroPK {
+		// Validate the access control key too, so a mismatched control_pk is
+		// rejected by the same rule as ControlKeys.
+		if err := a.Validate(); err != nil {
+			return PlaneKeys{}, err
+		}
+	}
+	write := keys.SecretKey
+	return PlaneKeys{Address: keys.PublicKey, ConvKey: keys.ConvKey, WriteKey: &write}, nil
+}
+
 // ControlKeys derives the split Control Plane (CORD-02 §5): the signer
 // keypair from the staff-held control_root and the read conversation key
 // from the community_root.

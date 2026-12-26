@@ -296,6 +296,7 @@ func (s *Session) LatestMessageAt(ctx context.Context, channelID [32]byte) (wire
 	// retained superseded scopes only when it has none, so a rekeyed channel's
 	// unread still reflects history that predates the rotation.
 	newestID := ""
+	authorized := s.deleteAuthorizer(channelID)
 	for i, chatScope := range scopes {
 		rows, err := s.queryOpened(ctx, chatScope, store.Query{Limit: scan, Descending: true})
 		if err != nil {
@@ -324,7 +325,7 @@ func (s *Session) LatestMessageAt(ctx context.Context, channelID [32]byte) (wire
 			// History omits expired (CORD-08) and deleted messages, so the read
 			// marker the UI stores never covers them; skip them here too or the
 			// badge would never clear.
-			if expired(opened, now) || messageDeleted(deletes, opened.ID, opened.PubKey) {
+			if expired(opened, now) || messageDeleted(deletes, opened.ID, opened.PubKey, authorized) {
 				continue
 			}
 			expiresAt, _, _ := ephemeral.Expiration(opened)
@@ -419,6 +420,7 @@ func (s *Session) RecentMessages(ctx context.Context, limit int) ([]HistoryMessa
 	scanned := 0
 	for i := range reads {
 		deletes := s.deleteFilter()
+		authorized := s.deleteAuthorizer(reads[i].channel)
 		for _, row := range results[i] {
 			if row.HasRumor {
 				noteMessageDelete(deletes, row.Rumor)
@@ -436,7 +438,7 @@ func (s *Session) RecentMessages(ctx context.Context, limit int) ([]HistoryMessa
 			if rumor.Kind != chatKind || expired(rumor, now) {
 				continue
 			}
-			if messageDeleted(deletes, rumor.ID, rumor.PubKey) {
+			if messageDeleted(deletes, rumor.ID, rumor.PubKey, authorized) {
 				continue
 			}
 			if _, ok := seen[rumor.ID]; ok {
@@ -487,6 +489,7 @@ func (s *Session) HistoryBefore(ctx context.Context, channelID [32]byte, before 
 	seen := make(map[nostr.ID]struct{})
 	opened := make(map[nostr.ID]struct{})
 	deletes := s.deleteFilter()
+	authorized := s.deleteAuthorizer(channelID)
 	out := make([]HistoryMessage, 0)
 	// appendWrap records one stored wrap and appends it when it is an in-window,
 	// unseen chat message. A wrap seen by an earlier widening pass is skipped,
@@ -536,7 +539,7 @@ func (s *Session) HistoryBefore(ctx context.Context, channelID [32]byte, before 
 				appendWrap(row)
 			}
 		}
-		out = filterDeletedMessages(out, deletes)
+		out = filterDeletedMessages(out, deletes, authorized)
 	} else {
 		// Bounded: read the newest wraps first and widen until the page is full
 		// or every scope is exhausted (STORE_TODO S1).
@@ -561,7 +564,7 @@ func (s *Session) HistoryBefore(ctx context.Context, channelID [32]byte, before 
 					appendWrap(row)
 				}
 			}
-			out = filterDeletedMessages(out, deletes)
+			out = filterDeletedMessages(out, deletes, authorized)
 			if len(out) >= limit || !truncated || window >= limit*historyReadWindowMax {
 				break
 			}
@@ -650,6 +653,7 @@ func (s *Session) HistoryFrom(ctx context.Context, channelID [32]byte, from Hist
 	seen := make(map[nostr.ID]struct{})
 	opened := make(map[nostr.ID]struct{})
 	deletes := s.deleteFilter()
+	authorized := s.deleteAuthorizer(channelID)
 	out := make([]HistoryMessage, 0)
 	// appendWrap records one stored wrap and appends it when it is an in-window,
 	// unseen chat message; a wrap seen by an earlier widening pass is skipped.
@@ -692,7 +696,7 @@ func (s *Session) HistoryFrom(ctx context.Context, channelID [32]byte, from Hist
 				appendWrap(row)
 			}
 		}
-		out = filterDeletedMessages(out, deletes)
+		out = filterDeletedMessages(out, deletes, authorized)
 	} else {
 		// Bounded: read the oldest wraps after the cursor first (ascending) and
 		// widen until the page is full or every scope is exhausted (STORE_TODO
@@ -718,7 +722,7 @@ func (s *Session) HistoryFrom(ctx context.Context, channelID [32]byte, from Hist
 					appendWrap(row)
 				}
 			}
-			out = filterDeletedMessages(out, deletes)
+			out = filterDeletedMessages(out, deletes, authorized)
 			if len(out) >= limit || !truncated || window >= limit*historyReadWindowMax {
 				break
 			}

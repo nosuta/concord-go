@@ -427,7 +427,7 @@ func (DirectiveEvent) isEvent() {}
 // standing that admitted it (CORD-03 §1 take-backs), or its author deleted it
 // with a NIP-09 kind-5 delete. For an author delete, Author is the delete's
 // author and matches the message's author; it is zero for a moderation
-// take-back.
+// take-back, including a moderator's kind-5 delete of another member's post.
 type MessageRetractedEvent struct {
 	Community [32]byte
 	Channel   [32]byte

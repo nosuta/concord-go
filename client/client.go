@@ -57,7 +57,8 @@ var (
 	ErrReactionTarget = errors.New("client: reaction needs a target rumor id")
 	// ErrMessageTarget reports a delete without a target message rumor id.
 	ErrMessageTarget = errors.New("client: delete needs a target message rumor id")
-	// ErrMessageAuthor reports an attempt to delete another account's message.
+	// ErrMessageAuthor reports an attempt to delete another account's
+	// message without being an authorized moderator for it.
 	ErrMessageAuthor = errors.New("client: cannot delete another author's message")
 	// ErrCommunityLeft reports that a community was left on this device. Its
 	// local leave tombstone blocks re-adoption from any path (Restore, a

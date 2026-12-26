@@ -323,6 +323,7 @@ func (s *Session) scanThreadReplies(ctx context.Context, channelID [32]byte, roo
 	}
 	seen := make(map[nostr.ID]struct{})
 	out := make([]ThreadReply, 0, limit)
+	authorized := s.deleteAuthorizer(channelID)
 	for _, sc := range scopes {
 		rows, err := s.queryOpened(ctx, sc, query)
 		if err != nil {
@@ -342,7 +343,7 @@ func (s *Session) scanThreadReplies(ctx context.Context, channelID [32]byte, roo
 			if rumor.Kind != DefaultThreadKind || expired(rumor, now) {
 				continue
 			}
-			if messageDeleted(deletes, rumor.ID, rumor.PubKey) {
+			if messageDeleted(deletes, rumor.ID, rumor.PubKey, authorized) {
 				continue
 			}
 			tag := rumor.Tags.Find("E")
@@ -430,14 +431,19 @@ func (s *Session) buildThreadIndexLocked(ctx context.Context, channelID [32]byte
 		}
 	}
 	now := s.client.cfg.Now()
+	authorized := s.deleteAuthorizerLocked(channelID)
 	for _, sc := range scopes {
 		rows, err := s.queryOpened(ctx, sc, store.Query{Limit: DefaultThreadScan, Descending: true})
 		if err != nil {
 			return err
 		}
-		deletes := make(map[deleteRef]struct{}, len(s.deletedMessages))
-		for ref := range s.deletedMessages {
-			deletes[ref] = struct{}{}
+		deletes := make(messageDeletes, len(s.deletedMessages))
+		for target, deleters := range s.deletedMessages {
+			copied := make(map[nostr.PubKey]struct{}, len(deleters))
+			for deleter := range deleters {
+				copied[deleter] = struct{}{}
+			}
+			deletes[target] = copied
 		}
 		for _, row := range rows {
 			if row.HasRumor {
@@ -452,7 +458,7 @@ func (s *Session) buildThreadIndexLocked(ctx context.Context, channelID [32]byte
 			if rumor.Kind != DefaultThreadKind || expired(rumor, now) {
 				continue
 			}
-			if messageDeleted(deletes, rumor.ID, rumor.PubKey) {
+			if messageDeleted(deletes, rumor.ID, rumor.PubKey, authorized) {
 				continue
 			}
 			s.noteThreadReplyLocked(channelID, rumor)

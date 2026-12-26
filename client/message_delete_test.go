@@ -100,7 +100,7 @@ func TestDeleteMessage(t *testing.T) {
 	// old chat wraps); history and lookups must still hide the target from the
 	// stored kind-5 delete.
 	session.mu.Lock()
-	session.deletedMessages = map[deleteRef]struct{}{}
+	session.deletedMessages = messageDeletes{}
 	session.mu.Unlock()
 	messages, err = session.History(ctx, channelID, 0)
 	if err != nil {
@@ -186,6 +186,162 @@ func TestDeleteMessageRejectsOtherAuthor(t *testing.T) {
 		t.Fatalf("MessageByID after rejected delete: found=%v err=%v", found, err)
 	}
 	_ = owner
+}
+
+// moderatorDeleteSessions opens a plain author member session and a
+// moderator member session (holding MANAGE_MESSAGES by a Position-5 role
+// the owner granted before the moderator session opened, so it folds the
+// grant) alongside the owner session from threadTestSession.
+func moderatorDeleteSessions(t *testing.T, seed byte, channelID [32]byte) (c *Client, owner *Session, author *Session, moderator *Session, moderatorKey nostr.PubKey) {
+	t.Helper()
+	ctx := context.Background()
+	c, _, owner = threadTestSession(t, seed, channelID)
+
+	// The grant is published before either member session opens, so both
+	// fold it (and the role) on Load: the moderator needs it to publish the
+	// delete and the author needs it to honor the moderator's delete.
+	role, err := owner.CreateRole(ctx, community.Role{
+		Name:        "Mods",
+		Position:    5,
+		Permissions: community.PermManageMessages,
+		ScopeServer: true,
+	}, 1_700_000_001_000)
+	if err != nil {
+		t.Fatalf("create moderator role: %v", err)
+	}
+	moderatorKey = (nostr.SecretKey{seed + 2}).Public()
+	if err := owner.Grant(ctx, moderatorKey, [][32]byte{role.RoleID}, nil, 1_700_000_002_000); err != nil {
+		t.Fatalf("grant moderator role: %v", err)
+	}
+
+	authorKey := nostr.SecretKey{seed + 1}
+	authorPub, err := c.AddAccount(authorKey)
+	if err != nil {
+		t.Fatalf("add author: %v", err)
+	}
+	author, err = c.OpenSession(authorPub, memberView(owner.Access()))
+	if err != nil {
+		t.Fatalf("open author session: %v", err)
+	}
+	if err := author.Load(ctx); err != nil {
+		t.Fatalf("load author session: %v", err)
+	}
+	if err := author.AddChannel(owner.Channels()[0]); err != nil {
+		t.Fatalf("author add channel: %v", err)
+	}
+	if _, err := c.AddAccount(nostr.SecretKey{seed + 2}); err != nil {
+		t.Fatalf("add moderator: %v", err)
+	}
+	moderator, err = c.OpenSession(moderatorKey, memberView(owner.Access()))
+	if err != nil {
+		t.Fatalf("open moderator session: %v", err)
+	}
+	if err := moderator.Load(ctx); err != nil {
+		t.Fatalf("load moderator session: %v", err)
+	}
+	if err := moderator.AddChannel(owner.Channels()[0]); err != nil {
+		t.Fatalf("moderator add channel: %v", err)
+	}
+	return c, owner, author, moderator, moderatorKey
+}
+
+// TestModeratorDeleteMessage checks that a MANAGE_MESSAGES holder who
+// outranks the author can delete another member's message: the writer
+// publishes the delete, history and point lookups stop returning it on
+// every session, and the live retraction is a moderation take-back (zero
+// Author).
+func TestModeratorDeleteMessage(t *testing.T) {
+	ctx := context.Background()
+	channelID := [32]byte{31}
+	_, owner, author, moderator, _ := moderatorDeleteSessions(t, 97, channelID)
+
+	moderator.mu.Lock()
+	folded := moderator.canModerateDeleteLocked(channelID, moderator.account, author.account)
+	moderator.mu.Unlock()
+	if !folded {
+		t.Fatal("moderator session did not fold the MANAGE_MESSAGES grant")
+	}
+	_, target, err := author.SendMessageRumor(ctx, channelID, "spam", wire.Millis(1_700_000_000_000))
+	if err != nil {
+		t.Fatalf("author send: %v", err)
+	}
+
+	sub := owner.client.Subscribe()
+	defer sub.Close()
+	if _, err := moderator.DeleteMessage(ctx, channelID, target.ID); err != nil {
+		t.Fatalf("moderator DeleteMessage: %v", err)
+	}
+
+	for name, s := range map[string]*Session{"owner": owner, "author": author, "moderator": moderator} {
+		messages, err := s.History(ctx, channelID, 0)
+		if err != nil {
+			t.Fatalf("%s History: %v", name, err)
+		}
+		if len(messages) != 0 {
+			t.Fatalf("%s History after moderator delete = %#v, want empty", name, messages)
+		}
+		if _, found, err := s.MessageByID(ctx, channelID, target.ID); err != nil || found {
+			t.Fatalf("%s MessageByID after moderator delete: found=%v err=%v", name, found, err)
+		}
+	}
+
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case ev := <-sub.Events():
+			retracted, ok := ev.(MessageRetractedEvent)
+			if !ok || retracted.Channel != channelID || retracted.ID != target.ID {
+				continue
+			}
+			if retracted.Author != (nostr.PubKey{}) {
+				t.Fatalf("moderator retraction Author = %s, want zero (moderation take-back)", retracted.Author.Hex())
+			}
+			goto retracted
+		case <-deadline:
+			t.Fatalf("no MessageRetractedEvent for %s", target.ID.Hex())
+		}
+	}
+retracted:
+}
+
+// TestModeratorDeleteRejectsOutrankedAuthor checks that a moderator cannot
+// delete a higher-ranked member's (here the owner's) post: the writer
+// refuses, and a hand-crafted moderator delete is ignored by receivers.
+func TestModeratorDeleteRejectsOutrankedAuthor(t *testing.T) {
+	ctx := context.Background()
+	channelID := [32]byte{32}
+	_, owner, _, moderator, moderatorPub := moderatorDeleteSessions(t, 101, channelID)
+
+	_, target, err := owner.SendMessageRumor(ctx, channelID, "owner post", wire.Millis(1_700_000_000_000))
+	if err != nil {
+		t.Fatalf("owner send: %v", err)
+	}
+	if _, err := moderator.DeleteMessage(ctx, channelID, target.ID); !errors.Is(err, ErrMessageAuthor) {
+		t.Fatalf("moderator DeleteMessage on owner post = %v, want ErrMessageAuthor", err)
+	}
+
+	foreign := nostr.Event{
+		Kind:      DefaultDeleteKind,
+		PubKey:    moderatorPub,
+		CreatedAt: nostr.Timestamp(time.Now().Unix()),
+		Content:   "",
+		Tags: nostr.Tags{
+			{"e", target.ID.Hex()},
+			{"k", "9"},
+		},
+	}
+	foreign.ID = foreign.GetID()
+	owner.mu.Lock()
+	owner.applyChatLocked(channelID, foreign)
+	owner.mu.Unlock()
+
+	messages, err := owner.History(ctx, channelID, 0)
+	if err != nil {
+		t.Fatalf("History: %v", err)
+	}
+	if len(messages) != 1 || messages[0].ID != target.ID {
+		t.Fatalf("History after outranked moderator delete = %#v, want original message", messages)
+	}
 }
 
 // TestDeleteThreadReply checks that the same NIP-09 delete works for a

@@ -165,6 +165,19 @@ func (c *Client) FetchNaddrWithRelays(ctx context.Context, naddr string, extraRe
 // and whose signature verifies is returned; the id addresses one event, so
 // the first valid copy is canonical and no newest-wins pass is needed.
 func (c *Client) FetchNevent(ctx context.Context, nevent string, opts nostr.SubscriptionOptions) (nostr.Event, error) {
+	return c.FetchNeventWithRelays(ctx, nevent, nil, opts)
+}
+
+// FetchNeventWithRelays fetches the exact event a nevent points to from the
+// nevent's relay hints plus extraRelays supplied by the caller's context
+// (for example the relays of the community whose chat carried the reference
+// and the client's configured relays), so a nevent whose hints are stale —
+// the hint relay no longer carries the event — still resolves where it was
+// posted. A nevent with neither hints nor extraRelays is refused with
+// ErrNoRelayHints. Only the event whose id (and, when the pointer carries
+// them, author and kind) matches the pointer and whose signature verifies
+// is returned.
+func (c *Client) FetchNeventWithRelays(ctx context.Context, nevent string, extraRelays []string, opts nostr.SubscriptionOptions) (nostr.Event, error) {
 	if c.cfg.Pool == nil {
 		return nostr.Event{}, ErrNoPool
 	}
@@ -179,7 +192,7 @@ func (c *Client) FetchNevent(ctx context.Context, nevent string, opts nostr.Subs
 	if !ok {
 		return nostr.Event{}, fmt.Errorf("%w: not a nevent pointer", ErrReference)
 	}
-	relays := mergeRelays(pointer.Relays)
+	relays := mergeRelays(pointer.Relays, extraRelays)
 	if len(relays) == 0 {
 		return nostr.Event{}, ErrNoRelayHints
 	}

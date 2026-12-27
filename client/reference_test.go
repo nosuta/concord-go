@@ -158,6 +158,49 @@ func TestFetchNeventUsesHintsAndRefusesWithout(t *testing.T) {
 	}
 }
 
+func TestFetchNeventWithRelaysUsesContextWhenHintsAreStale(t *testing.T) {
+	ctx := context.Background()
+	pool := newFakePool()
+	c := referenceClient(t, pool)
+	author, _ := c.AddAccount(nostr.SecretKey{11})
+
+	note := nostr.Event{
+		Kind:      nostr.KindTextNote,
+		PubKey:    author,
+		CreatedAt: 1_700_000_100,
+		Content:   "context copy",
+	}
+	if err := note.Sign(nostr.SecretKey{11}); err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+	pool.store(note)
+
+	nevent := nip19.EncodeNevent(note.ID, []string{"wss://stale.example"}, author)
+	got, err := c.FetchNeventWithRelays(ctx, nevent, []string{"wss://context.example"}, nostr.SubscriptionOptions{})
+	if err != nil {
+		t.Fatalf("fetch with context relays: %v", err)
+	}
+	if got.ID != note.ID {
+		t.Fatalf("fetched wrong event")
+	}
+	if !pool.fetchedFrom("wss://stale.example") || !pool.fetchedFrom("wss://context.example") {
+		t.Fatalf("fetch did not query both the nevent hint and the context relay")
+	}
+
+	// Context can also resolve a hintless nevent, while the hints-only API
+	// still refuses it.
+	noHints := nip19.EncodeNevent(note.ID, nil, author)
+	if _, err := c.FetchNevent(ctx, noHints, nostr.SubscriptionOptions{}); !errors.Is(err, ErrNoRelayHints) {
+		t.Fatalf("hints-only fetch without hints = %v, want ErrNoRelayHints", err)
+	}
+	if _, err := c.FetchNeventWithRelays(ctx, noHints, []string{"wss://context.example"}, nostr.SubscriptionOptions{}); err != nil {
+		t.Fatalf("context fetch without nevent hints: %v", err)
+	}
+	if _, err := c.FetchNeventWithRelays(ctx, noHints, nil, nostr.SubscriptionOptions{}); !errors.Is(err, ErrNoRelayHints) {
+		t.Fatalf("fetch with neither hints nor context = %v, want ErrNoRelayHints", err)
+	}
+}
+
 func TestFetchNaddrWithRelaysUsesCommunityContext(t *testing.T) {
 	ctx := context.Background()
 	pool := newFakePool()

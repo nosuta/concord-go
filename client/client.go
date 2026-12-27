@@ -1183,32 +1183,78 @@ func (c *Client) Restore(ctx context.Context) ([]*Session, error) {
 	}
 	var opened []*Session
 	for _, ref := range refs {
-		id, err := parseHex32(ref.Community)
-		if err != nil {
-			continue
+		if session, ok := c.restoreRef(ctx, ref); ok {
+			opened = append(opened, session)
 		}
-		account, err := nostr.PubKeyFromHex(ref.Account)
-		if err != nil {
-			continue
-		}
-		if _, exists := c.SessionFor(account, id); exists {
-			continue
-		}
-		raw, ok, err := c.cfg.Store.Blob(ctx, accessKeyPrefix+ref.Community+"/"+ref.Account)
-		if err != nil || !ok {
-			continue
-		}
-		access, err := decodeAccess(raw)
-		if err != nil {
-			continue
-		}
-		session, err := c.OpenSession(account, access)
-		if err != nil {
-			continue
-		}
-		opened = append(opened, session)
 	}
 	return opened, nil
+}
+
+// RestoreSession reopens the one persisted session for
+// (account, communityID), returning the already-open session when it is
+// open and (nil, nil) when the store holds no usable record for it. It is
+// the lazy counterpart of Restore: a frontend that paints from a persisted
+// snapshot only needs the last-opened community at startup, and can restore
+// each remaining membership when the user actually opens it instead of
+// paying every session's store reads on the startup path. Accounts must be
+// registered first, as for Restore.
+func (c *Client) RestoreSession(ctx context.Context, account nostr.PubKey, communityID [32]byte) (*Session, error) {
+	if c.cfg.Store == nil {
+		return nil, ErrNoStore
+	}
+	if session, ok := c.SessionFor(account, communityID); ok {
+		return session, nil
+	}
+	refs, err := c.loadRefs(ctx)
+	if err != nil {
+		return nil, err
+	}
+	wantCommunity := hex.EncodeToString(communityID[:])
+	wantAccount := account.Hex()
+	for _, ref := range refs {
+		if ref.Community != wantCommunity || ref.Account != wantAccount {
+			continue
+		}
+		if session, ok := c.restoreRef(ctx, ref); ok {
+			return session, nil
+		}
+		break
+	}
+	// A concurrent Restore may have opened it while this call ran.
+	if session, ok := c.SessionFor(account, communityID); ok {
+		return session, nil
+	}
+	return nil, nil
+}
+
+// restoreRef opens the session recorded by ref. It reports false for every
+// skippable record: a corrupt ref/access blob, an unregistered account, or
+// a session a concurrent restore already opened.
+func (c *Client) restoreRef(ctx context.Context, ref sessionRef) (*Session, bool) {
+	id, err := parseHex32(ref.Community)
+	if err != nil {
+		return nil, false
+	}
+	account, err := nostr.PubKeyFromHex(ref.Account)
+	if err != nil {
+		return nil, false
+	}
+	if _, exists := c.SessionFor(account, id); exists {
+		return nil, false
+	}
+	raw, ok, err := c.cfg.Store.Blob(ctx, accessKeyPrefix+ref.Community+"/"+ref.Account)
+	if err != nil || !ok {
+		return nil, false
+	}
+	access, err := decodeAccess(raw)
+	if err != nil {
+		return nil, false
+	}
+	session, err := c.OpenSession(account, access)
+	if err != nil {
+		return nil, false
+	}
+	return session, true
 }
 
 func encodeAccess(a community.Access) ([]byte, error) {

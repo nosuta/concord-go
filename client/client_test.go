@@ -135,6 +135,73 @@ func TestCreateCommunityPersistRestore(t *testing.T) {
 	}
 }
 
+// TestRestoreSessionOnlyOne checks the lazy counterpart of Restore: it opens
+// exactly the requested persisted session, leaves the others closed, and is
+// a no-op for an already-open or unknown community.
+func TestRestoreSessionOnlyOne(t *testing.T) {
+	mem := store.NewMemStore()
+	t.Cleanup(func() { _ = mem.Close() })
+
+	c, err := New(Config{Pool: newFakePool(), Store: mem})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	ownerKey := nostr.SecretKey{3}
+	owner, err := c.AddAccount(ownerKey)
+	if err != nil {
+		t.Fatalf("add account: %v", err)
+	}
+	first, err := c.CreateCommunity(owner, CommunityOptions{
+		Channels: []community.Channel{{ID: [32]byte{7}}},
+	})
+	if err != nil {
+		t.Fatalf("create first: %v", err)
+	}
+	second, err := c.CreateCommunity(owner, CommunityOptions{
+		Channels: []community.Channel{{ID: [32]byte{8}}},
+	})
+	if err != nil {
+		t.Fatalf("create second: %v", err)
+	}
+
+	c2, err := New(Config{Pool: newFakePool(), Store: mem})
+	if err != nil {
+		t.Fatalf("new client 2: %v", err)
+	}
+	if _, err := c2.AddAccount(ownerKey); err != nil {
+		t.Fatalf("add account 2: %v", err)
+	}
+
+	opened, err := c2.RestoreSession(context.Background(), owner, second.CommunityID())
+	if err != nil {
+		t.Fatalf("restore session: %v", err)
+	}
+	if opened == nil || opened.CommunityID() != second.CommunityID() {
+		t.Fatalf("restored session = %v, want the second community", opened)
+	}
+	if got := len(c2.Sessions()); got != 1 {
+		t.Fatalf("open sessions after lazy restore = %d, want 1", got)
+	}
+	// Already open: the same session comes back without reopening.
+	again, err := c2.RestoreSession(context.Background(), owner, second.CommunityID())
+	if err != nil || again != opened {
+		t.Fatalf("second restore = %v, %v; want the same session", again, err)
+	}
+	// Unknown community: a miss, not an error.
+	missing, err := c2.RestoreSession(context.Background(), owner, [32]byte{99})
+	if err != nil || missing != nil {
+		t.Fatalf("unknown restore = %v, %v; want nil, nil", missing, err)
+	}
+	// The full Restore afterwards opens only the remaining session.
+	rest, err := c2.Restore(context.Background())
+	if err != nil {
+		t.Fatalf("full restore: %v", err)
+	}
+	if len(rest) != 1 || rest[0].CommunityID() != first.CommunityID() {
+		t.Fatalf("full restore opened %d sessions, want only the first community", len(rest))
+	}
+}
+
 func TestPrivateChannelKeyPersists(t *testing.T) {
 	pool := newFakePool()
 	mem := store.NewMemStore()

@@ -15,7 +15,7 @@ import (
 // link coordinate.
 var ErrBundleNotFound = errors.New("client: invite bundle not found")
 
-// ErrNoRelayHints reports an addressable reference (an naddr or an invite
+// ErrNoRelayHints reports a reference (an naddr, a nevent, or an invite
 // link) that carries no relay hints. Such a reference is refused rather than
 // fetched from the client's configured relays: a coordinate pasted into a chat
 // message must not fan a lookup out across every relay the client knows
@@ -155,6 +155,61 @@ func (c *Client) FetchNaddrWithRelays(ctx context.Context, naddr string, extraRe
 		filter.Tags = nostr.TagMap{"d": {pointer.Identifier}}
 	}
 	return c.fetchNewest(ctx, relays, filter, opts)
+}
+
+// FetchNevent fetches the exact event a nevent points to, using only the
+// relay hints carried by the nevent. A nevent without hints is refused with
+// ErrNoRelayHints, so following a reference pasted into a message never
+// reaches the client's configured relays (GUI-58). Only the event whose id
+// (and, when the pointer carries them, author and kind) matches the pointer
+// and whose signature verifies is returned; the id addresses one event, so
+// the first valid copy is canonical and no newest-wins pass is needed.
+func (c *Client) FetchNevent(ctx context.Context, nevent string, opts nostr.SubscriptionOptions) (nostr.Event, error) {
+	if c.cfg.Pool == nil {
+		return nostr.Event{}, ErrNoPool
+	}
+	prefix, data, err := nip19.Decode(strings.TrimSpace(nevent))
+	if err != nil {
+		return nostr.Event{}, fmt.Errorf("%w: %v", ErrReference, err)
+	}
+	if prefix != "nevent" {
+		return nostr.Event{}, fmt.Errorf("%w: not a nevent", ErrReference)
+	}
+	pointer, ok := data.(nostr.EventPointer)
+	if !ok {
+		return nostr.Event{}, fmt.Errorf("%w: not a nevent pointer", ErrReference)
+	}
+	relays := mergeRelays(pointer.Relays)
+	if len(relays) == 0 {
+		return nostr.Event{}, ErrNoRelayHints
+	}
+	filter := nostr.Filter{IDs: []nostr.ID{pointer.ID}}
+	if pointer.Author != nostr.ZeroPK {
+		filter.Authors = []nostr.PubKey{pointer.Author}
+	}
+	if pointer.Kind != 0 {
+		filter.Kinds = []nostr.Kind{pointer.Kind}
+	}
+	for relayEvent := range c.cfg.Pool.FetchMany(ctx, relays, filter, opts) {
+		evt := relayEvent.Event
+		if evt.ID != pointer.ID {
+			continue
+		}
+		if pointer.Author != nostr.ZeroPK && evt.PubKey != pointer.Author {
+			continue
+		}
+		if pointer.Kind != 0 && evt.Kind != pointer.Kind {
+			continue
+		}
+		if !evt.VerifyIDAndSignature() {
+			continue
+		}
+		return evt, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nostr.Event{}, err
+	}
+	return nostr.Event{}, ErrReferenceNotFound
 }
 
 // PreviewInvite resolves a shareable invite link into its open bundle, fetching

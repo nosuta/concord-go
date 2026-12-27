@@ -106,6 +106,58 @@ func TestFetchNaddrUsesHintsAndRefusesWithout(t *testing.T) {
 	}
 }
 
+func TestFetchNeventUsesHintsAndRefusesWithout(t *testing.T) {
+	ctx := context.Background()
+	pool := newFakePool()
+	mem := store.NewMemStore()
+	t.Cleanup(func() { _ = mem.Close() })
+	c, err := New(Config{
+		Pool:   pool,
+		Store:  mem,
+		Relays: []string{"wss://configured.example"},
+	})
+	if err != nil {
+		t.Fatalf("new client: %v", err)
+	}
+	author, _ := c.AddAccount(nostr.SecretKey{9})
+
+	note := nostr.Event{
+		Kind:      nostr.KindTextNote,
+		PubKey:    author,
+		CreatedAt: 1_700_000_000,
+		Content:   "hello **world**",
+	}
+	if err := note.Sign(nostr.SecretKey{9}); err != nil {
+		t.Fatalf("sign: %v", err)
+	}
+	pool.store(note)
+
+	nevent := nip19.EncodeNevent(note.ID, []string{"wss://relay.example"}, author)
+	got, err := c.FetchNevent(ctx, nevent, nostr.SubscriptionOptions{})
+	if err != nil {
+		t.Fatalf("fetch: %v", err)
+	}
+	if got.ID != note.ID || got.Content != note.Content {
+		t.Fatalf("fetched wrong event: %+v", got)
+	}
+	if !pool.fetchedFrom("wss://relay.example") {
+		t.Fatalf("fetch did not use the nevent's relay hints")
+	}
+	if pool.fetchedFrom("wss://configured.example") {
+		t.Fatalf("hint fetch leaked into the configured relays: %v", pool.fetchURLs)
+	}
+
+	noHints := nip19.EncodeNevent(note.ID, nil, author)
+	if _, err := c.FetchNevent(ctx, noHints, nostr.SubscriptionOptions{}); !errors.Is(err, ErrNoRelayHints) {
+		t.Fatalf("nevent without hints = %v, want ErrNoRelayHints", err)
+	}
+
+	missing := nip19.EncodeNevent(nostr.ID{42}, []string{"wss://relay.example"}, author)
+	if _, err := c.FetchNevent(ctx, missing, nostr.SubscriptionOptions{}); !errors.Is(err, ErrReferenceNotFound) {
+		t.Fatalf("unknown nevent = %v, want ErrReferenceNotFound", err)
+	}
+}
+
 func TestFetchNaddrWithRelaysUsesCommunityContext(t *testing.T) {
 	ctx := context.Background()
 	pool := newFakePool()

@@ -9,6 +9,7 @@ type ClientDebugStats struct {
 	Sessions          int
 	Subscribers       int
 	BufferedEvents    int
+	DroppedEvents     uint64
 	Profiles          int
 	ProfileFieldBytes int
 	ProfileRawBytes   int
@@ -25,6 +26,7 @@ func (c *Client) ClientDebugStats() ClientDebugStats {
 	c.mu.RUnlock()
 	stats.Subscribers = c.bus.SubscriberCount()
 	stats.BufferedEvents = c.bus.BufferedEvents()
+	stats.DroppedEvents = c.bus.Dropped()
 
 	c.profileMu.Lock()
 	stats.Profiles = len(c.profileCache)

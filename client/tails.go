@@ -63,13 +63,18 @@ func (s *Session) SyncChatTails(ctx context.Context, limit int) (int, error) {
 	}
 	// A timer-driven probe used to re-fetch the newestLimit wraps of every
 	// channel every tick even when the store already had them. When every
-	// channel has a cached newest timestamp, bound the shared filter there (with
-	// a small overlap for same-second late wraps) so relays return only what is
-	// genuinely new. Filters must share Since to still coalesce into one
-	// request, so one un-scanned channel keeps the unbounded fallback.
-	if since, ok := s.chatProbeSinceLocked(chat); ok {
+	// channel has a cached newest timestamp, bound each channel's filter at
+	// its own timestamp (with a small overlap for same-second late wraps) so
+	// relays return only what is genuinely new. The bound used to be the
+	// minimum across channels (filters had to share a Since to coalesce),
+	// but the pool's batched fetch keeps per-filter bounds, and one quiet
+	// channel's old timestamp dragged the shared bound days into the past —
+	// every tick then re-fetched (and re-parsed, and re-verified) hundreds
+	// of already-stored wraps for the busy channels. One un-scanned channel
+	// keeps the unbounded fallback for all.
+	if sinces, ok := s.chatProbeSincesLocked(chat); ok {
 		for i := range filters {
-			filters[i].Since = since
+			filters[i].Since = sinces[i]
 		}
 	}
 
@@ -120,34 +125,30 @@ func (s *Session) SyncChatTails(ctx context.Context, limit int) (int, error) {
 	return stored, nil
 }
 
-// chatProbeSinceLocked derives a common Since for the timer-driven tail probe.
-// It returns ok=false when any channel has no cached newest timestamp, because
-// a shared Since has to be safe for every filter in the coalesced request.
-func (s *Session) chatProbeSinceLocked(channels []planeScope) (nostr.Timestamp, bool) {
+// chatProbeSincesLocked derives a per-channel Since for the timer-driven
+// tail probe, aligned with channels. It returns ok=false when any channel
+// has no cached newest timestamp, because the probe then cannot bound that
+// channel's filter safely.
+func (s *Session) chatProbeSincesLocked(channels []planeScope) ([]nostr.Timestamp, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var since nostr.Timestamp
-	for _, sc := range channels {
-		entry, ok := s.latest[sc.channel]
-		if !ok || !entry.cached || entry.at <= 0 {
-			return 0, false
-		}
-		at := nostr.Timestamp(entry.at / 1000)
-		if since == 0 || at < since {
-			since = at
-		}
-	}
-	if since == 0 {
-		return 0, false
-	}
+	sinces := make([]nostr.Timestamp, len(channels))
 	// Re-read a two-minute overlap so a wrap dated in the same second as the
 	// cached newest message is not skipped (relays filter with second
 	// precision, and clocks can land slightly behind).
 	const overlap = 120
-	if since > overlap {
-		since -= overlap
-	} else {
-		since = 1
+	for i, sc := range channels {
+		entry, ok := s.latest[sc.channel]
+		if !ok || !entry.cached || entry.at <= 0 {
+			return nil, false
+		}
+		at := nostr.Timestamp(entry.at / 1000)
+		if at > overlap {
+			at -= overlap
+		} else {
+			at = 1
+		}
+		sinces[i] = at
 	}
-	return since, true
+	return sinces, true
 }

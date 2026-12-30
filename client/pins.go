@@ -178,22 +178,39 @@ func (s *Session) pinEntry(ctx context.Context, channelID [32]byte, messageID no
 	if !ok {
 		return pins.Entry{}, ErrUnknownChannel
 	}
-	wraps, err := s.client.cfg.Store.Query(ctx, s.scope(sc.address), store.Query{})
-	if err != nil {
-		return pins.Entry{}, err
-	}
-	for _, wrap := range wraps {
-		opened, err := stream.OpenStoredEvent(wrap, sc.keys)
+	// Stream the scope: the entry needs the wrap's seal, which the opened
+	// read does not carry, and materializing every wrap of the channel just
+	// to find one message was a whole-scope peak on the Web worker.
+	var (
+		entry  pins.Entry
+		found  bool
+		keyErr error
+	)
+	errFound := errors.New("client: pin target found")
+	err := s.streamStoredOpened(ctx, sc, store.Query{}, func(ev store.OpenedEvent) error {
+		opened, err := stream.OpenStoredEvent(ev.Event, sc.keys)
 		if err != nil || opened.Rumor.ID != messageID {
-			continue
+			return nil
 		}
 		keys, err := pins.OneShotKeys(sc.keys.ConvKey, opened.Seal)
 		if err != nil {
-			return pins.Entry{}, err
+			keyErr = err
+			return errFound
 		}
-		return pins.Entry{Seal: opened.Seal, Keys: keys}, nil
+		entry = pins.Entry{Seal: opened.Seal, Keys: keys}
+		found = true
+		return errFound
+	})
+	if keyErr != nil {
+		return pins.Entry{}, keyErr
 	}
-	return pins.Entry{}, ErrMessageNotFound
+	if err != nil && !errors.Is(err, errFound) {
+		return pins.Entry{}, err
+	}
+	if !found {
+		return pins.Entry{}, ErrMessageNotFound
+	}
+	return entry, nil
 }
 
 // publishPins renders and publishes the channel's updated Pin List as a vsk 11

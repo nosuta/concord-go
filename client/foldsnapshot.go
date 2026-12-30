@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"sort"
 
 	"github.com/nosuta/concord-go/pkg/community"
@@ -13,9 +14,16 @@ import (
 	"github.com/nosuta/nostr"
 )
 
-// foldSnapshotVersion tags the persisted fold snapshot; a mismatch discards it
-// and the client folds normally.
+// foldSnapshotVersion tags the legacy JSON fold snapshot blob; a mismatch
+// discards it and the client folds normally. New writes use the framed
+// format below (foldSnapshotFramedVersion), which stores the raw state
+// bytes behind a 1-byte version and the 32-byte digest so persisting does
+// not re-marshal the whole state into a second full copy — the snapshot of
+// a large community is itself tens of MiB, and doubling it on every sync
+// was a standing peak on the Web worker.
 const foldSnapshotVersion = 1
+
+const foldSnapshotFramedVersion = 2
 
 // foldSnapshotBlob persists a community's folded state together with the digest
 // of the wrap ids it was folded from. On a warm open the digest is recomputed
@@ -80,19 +88,19 @@ func (s *Session) restoreFoldSnapshot(ctx context.Context, scopes []planeScope) 
 	if err != nil || !ok || len(raw) == 0 {
 		return false, nil
 	}
-	var blob foldSnapshotBlob
-	if err := json.Unmarshal(raw, &blob); err != nil || blob.Version != foldSnapshotVersion {
+	storedDigest, stateBytes, parsed := parseFoldSnapshot(raw)
+	if !parsed {
 		return false, nil
 	}
 	digest, ids, err := s.foldDigest(ctx, scopes)
 	if err != nil {
 		return false, err
 	}
-	if blob.Digest != digest {
+	if storedDigest != digest {
 		// The stored wraps changed since the snapshot: fall back to folding.
 		return false, nil
 	}
-	state, err := community.RestoreState(blob.State)
+	state, err := community.RestoreState(stateBytes)
 	if err != nil {
 		// A corrupt or outdated snapshot: discard it and fold.
 		_ = st.DeleteBlob(ctx, foldSnapshotKey(s.account, s.communityID))
@@ -119,6 +127,40 @@ func (s *Session) restoreFoldSnapshot(ctx context.Context, scopes []planeScope) 
 	return true, nil
 }
 
+// encodeFoldSnapshot frames the digest and raw state bytes for storage:
+// [version byte][digest (32 bytes)][state]. One allocation beyond the
+// state bytes Snapshot already produced.
+func encodeFoldSnapshot(digest string, state []byte) ([]byte, error) {
+	rawDigest, err := hex.DecodeString(digest)
+	if err != nil || len(rawDigest) != 32 {
+		return nil, fmt.Errorf("client: fold snapshot digest: %w", err)
+	}
+	out := make([]byte, 0, 1+len(rawDigest)+len(state))
+	out = append(out, foldSnapshotFramedVersion)
+	out = append(out, rawDigest...)
+	out = append(out, state...)
+	return out, nil
+}
+
+// parseFoldSnapshot reads either the framed format or the legacy JSON blob
+// (version 1), returning the hex digest and the raw state bytes.
+func parseFoldSnapshot(raw []byte) (digest string, state []byte, ok bool) {
+	if len(raw) == 0 {
+		return "", nil, false
+	}
+	if raw[0] == '{' {
+		var blob foldSnapshotBlob
+		if err := json.Unmarshal(raw, &blob); err != nil || blob.Version != foldSnapshotVersion {
+			return "", nil, false
+		}
+		return blob.Digest, blob.State, true
+	}
+	if raw[0] == foldSnapshotFramedVersion && len(raw) > 33 {
+		return hex.EncodeToString(raw[1:33]), raw[33:], true
+	}
+	return "", nil, false
+}
+
 // persistFoldSnapshot writes the current folded state and the digest of the
 // wraps it covers. Best-effort: a store failure only costs a re-fold later.
 func (s *Session) persistFoldSnapshot(ctx context.Context, scopes []planeScope) {
@@ -126,6 +168,8 @@ func (s *Session) persistFoldSnapshot(ctx context.Context, scopes []planeScope) 
 	if st == nil {
 		return
 	}
+	s.foldSnapshotMu.Lock()
+	defer s.foldSnapshotMu.Unlock()
 	digest, _, err := s.foldDigest(ctx, scopes)
 	if err != nil {
 		return
@@ -143,7 +187,7 @@ func (s *Session) persistFoldSnapshot(ctx context.Context, scopes []planeScope) 
 	if err != nil {
 		return
 	}
-	encoded, err := json.Marshal(foldSnapshotBlob{Version: foldSnapshotVersion, Digest: digest, State: state})
+	encoded, err := encodeFoldSnapshot(digest, state)
 	if err != nil {
 		return
 	}

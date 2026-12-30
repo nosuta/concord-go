@@ -16,6 +16,9 @@ import (
 // ErrClosed is returned by every operation on a closed store.
 var ErrClosed = errors.New("store: closed")
 
+// ErrNilStreamCallback is returned by QueryOpenedStream with a nil callback.
+var ErrNilStreamCallback = errors.New("store: nil stream callback")
+
 // Scope partitions stored events by the stream they arrived on. Address is
 // the stream pubkey (the fixed wrap author a subscription is keyed by);
 // Community is the owning community, left zero for streams that are not
@@ -127,6 +130,23 @@ type Pruner interface {
 	// and reports how many it removed. A store that predates the expiry
 	// column classifies those rows in bounded batches.
 	PurgeExpired(ctx context.Context, scope Scope, now time.Time) (int, error)
+}
+
+// OpenedStreamer is the optional streaming extension of [Store]. It delivers
+// the matches of a query one event at a time, in exactly the order Query
+// would return them, so a caller that folds or scans a whole scope never has
+// to materialize every wrap and cached rumor at once. On the Web worker a
+// whole-scope materialization is what raises the wasm high-water mark, and
+// the reserved heap never shrinks back. Callers fall back to QueryScopes
+// when the store lacks it.
+//
+// The callback runs with no store lock held and no database cursor open, so
+// it may write back to the same store (for example PutRumors for a wrap it
+// just opened). The event passed to it is valid only for the duration of the
+// call: a caller that needs to keep it must copy what it keeps. Returning an
+// error from the callback stops the stream and returns that error.
+type OpenedStreamer interface {
+	QueryOpenedStream(ctx context.Context, scope Scope, q Query, fn func(OpenedEvent) error) error
 }
 
 // RumorLookup is the optional rumor-id index extension of [Store]. A store

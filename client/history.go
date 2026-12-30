@@ -529,14 +529,15 @@ func (s *Session) HistoryBefore(ctx context.Context, channelID [32]byte, before 
 
 	truncated := false
 	if limit < 1 {
-		// Unbounded: every message older than the cursor, read whole.
+		// Unbounded: every message older than the cursor, streamed one wrap
+		// at a time so the read never holds a whole scope twice over.
 		for _, chatScope := range scopes {
-			rows, err := s.queryOpened(ctx, chatScope, query)
+			err := s.forEachOpened(ctx, chatScope, query, func(row store.OpenedEvent) error {
+				appendWrap(row)
+				return nil
+			})
 			if err != nil {
 				return nil, false, err
-			}
-			for _, row := range rows {
-				appendWrap(row)
 			}
 		}
 		out = filterDeletedMessages(out, deletes, authorized)
@@ -686,14 +687,15 @@ func (s *Session) HistoryFrom(ctx context.Context, channelID [32]byte, from Hist
 	}
 
 	if limit < 1 {
-		// Unbounded: every message at or after the cursor, read whole.
+		// Unbounded: every message at or after the cursor, streamed one wrap
+		// at a time so the read never holds a whole scope twice over.
 		for _, chatScope := range scopes {
-			rows, err := s.queryOpened(ctx, chatScope, query)
+			err := s.forEachOpened(ctx, chatScope, query, func(row store.OpenedEvent) error {
+				appendWrap(row)
+				return nil
+			})
 			if err != nil {
 				return nil, false, err
-			}
-			for _, row := range rows {
-				appendWrap(row)
 			}
 		}
 		out = filterDeletedMessages(out, deletes, authorized)

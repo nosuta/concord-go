@@ -2,7 +2,6 @@ package client
 
 import (
 	"context"
-	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -16,7 +15,6 @@ import (
 	"github.com/nosuta/concord-go/pkg/giftwrap"
 	"github.com/nosuta/concord-go/pkg/invite"
 	"github.com/nosuta/concord-go/pkg/store"
-	"github.com/nosuta/concord-go/pkg/store/codec"
 	"github.com/nosuta/concord-go/pkg/stream"
 	"github.com/nosuta/concord-go/pkg/typing"
 	"github.com/nosuta/concord-go/pkg/voice"
@@ -97,6 +95,18 @@ type Session struct {
 	// each pass re-queries every folded scope's whole store (perf). It is
 	// cleared when the epoch changes (adoptAccess).
 	loaded bool
+	// loadMu serializes Load. RPCs dispatch concurrently and several paths
+	// (rail refresh, channel ops) call Load at once; without it concurrent
+	// Loads both pass the loaded check and fold the same scopes twice,
+	// stacking their transient allocations on the single Web worker. The
+	// second caller waits, then sees loaded and returns. Load never calls
+	// back into itself (its callees do not Load), so a plain mutex is safe.
+	loadMu sync.Mutex
+	// foldSnapshotMu serializes persistFoldSnapshot's check-marshal-put so
+	// concurrent syncs cannot both marshal the whole state at once. It is
+	// only ever acquired alone or under loadMu (Load's persist), never the
+	// other way round.
+	foldSnapshotMu sync.Mutex
 	// foldSnapshotSaved/foldDigest memoize the last persisted fold snapshot. A
 	// sync pass that stored nothing would otherwise re-marshal the whole
 	// community state (members, roles, editions) on every pass.
@@ -816,6 +826,105 @@ func (s *Session) queryOpenedScopes(ctx context.Context, scopes []planeScope, qu
 	return results, nil
 }
 
+// rumorFlushBatch is how many freshly opened rumors forEachOpened caches in
+// one PutRumors call. Batching bounds the slice held between flushes instead
+// of accumulating every fresh rumor of a whole-scope scan.
+const rumorFlushBatch = 256
+
+// forEachOpened streams one scope's opened events in query order: a wrap
+// with a cached rumor is delivered as-is, any other is opened with the
+// scope's keys and the fresh rumor is cached in batches of rumorFlushBatch
+// (best-effort, like queryOpenedScopes). A wrap that fails to open is
+// delivered with HasRumor false. The callback must not retain the event. It
+// replaces the unbounded queryOpened callers, which materialized the whole
+// scope (wraps and rumors) before processing a single row — on the Web
+// worker that materialization is the high-water mark.
+func (s *Session) forEachOpened(ctx context.Context, sc planeScope, q store.Query, fn func(store.OpenedEvent) error) error {
+	if s.client.cfg.Store == nil {
+		return ErrNoStore
+	}
+	var fresh []store.Rumor
+	flush := func() {
+		if len(fresh) == 0 {
+			return
+		}
+		if err := s.client.cfg.Store.PutRumors(ctx, fresh...); err != nil {
+			s.emitError("store", err)
+		}
+		fresh = fresh[:0]
+	}
+	deliver := func(ev store.OpenedEvent) error {
+		if !ev.HasRumor {
+			if opened, err := sc.openStored(ev.Event); err == nil {
+				ev.Rumor = opened.Rumor
+				ev.HasRumor = true
+				fresh = append(fresh, store.Rumor{
+					Scope: s.scope(sc.address),
+					ID:    ev.Event.ID,
+					Event: opened.Rumor,
+				})
+				if len(fresh) >= rumorFlushBatch {
+					flush()
+				}
+			}
+		}
+		if err := fn(ev); err != nil {
+			flush()
+			return err
+		}
+		return nil
+	}
+	var err error
+	if streamer, ok := store.Unwrap(s.client.cfg.Store).(store.OpenedStreamer); ok {
+		err = streamer.QueryOpenedStream(ctx, s.scope(sc.address), q, deliver)
+	} else {
+		// A store without the streaming extension keeps the materializing
+		// read; results are still processed (and rumors flushed) in batches.
+		var results [][]store.OpenedEvent
+		results, err = s.client.cfg.Store.QueryScopes(ctx, []store.ScopeQuery{{Scope: s.scope(sc.address), Query: q}})
+		for _, row := range results0(results) {
+			if err == nil {
+				err = deliver(row)
+			}
+		}
+	}
+	flush()
+	return err
+}
+
+func results0(results [][]store.OpenedEvent) []store.OpenedEvent {
+	if len(results) == 0 {
+		return nil
+	}
+	return results[0]
+}
+
+// streamStoredOpened streams one scope's stored events with their cached
+// rumors, without opening anything itself. The fold uses it so it can skip
+// already-folded and out-of-window wraps before paying to open them. The
+// callback must not retain the event.
+func (s *Session) streamStoredOpened(ctx context.Context, sc planeScope, q store.Query, fn func(store.OpenedEvent) error) error {
+	if s.client.cfg.Store == nil {
+		return ErrNoStore
+	}
+	if streamer, ok := store.Unwrap(s.client.cfg.Store).(store.OpenedStreamer); ok {
+		return streamer.QueryOpenedStream(ctx, s.scope(sc.address), q, fn)
+	}
+	results, err := s.client.cfg.Store.QueryScopes(ctx, []store.ScopeQuery{{Scope: s.scope(sc.address), Query: q}})
+	if err != nil {
+		return err
+	}
+	for _, row := range results0(results) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := fn(row); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // controlKeys derives the control plane keys, honoring the legacy one-key
 // scheme.
 func controlKeys(a community.Access) (community.PlaneKeys, error) {
@@ -963,7 +1072,8 @@ func (s *Session) applyOpened(ctx context.Context, plane community.Plane, channe
 		}
 		// Cache the decrypted chat rumor next to its wrap so a later read skips
 		// the NIP-44 open and Schnorr verify (STORE_TODO S2). Control/Guestbook
-		// keep their own per-scope blob cache (P0-B).
+		// rumors are cached in batch by foldStored instead (they arrive in
+		// folds, not one by one), in the same store column.
 		if plane == community.PlaneChat {
 			if err := s.client.cfg.Store.PutRumors(ctx, store.Rumor{Scope: scope, ID: opened.Wrap.ID, Event: opened.Rumor}); err != nil {
 				s.emitError("store", err)
@@ -1530,11 +1640,22 @@ func (s *Session) applyDissolved(opened stream.Opened) {
 	s.client.bus.Publish(DissolvedEvent{Community: s.communityID, Owner: s.access.Identity.Owner})
 }
 
+// seenCap bounds the emission-dedup set. It grows by one entry per emitted
+// event for the session's whole life, which on a long-lived busy session is
+// a slow leak of canonical 32-byte keys. Past the cap the set is dropped:
+// the folded set (checked before every emission path that calls markSeen)
+// remains the authoritative dedup, so forgetting old ids at worst re-emits
+// an event the fold already accepted long ago.
+const seenCap = 1 << 18
+
 // markSeen records an emission so an event echoed back by a relay does not
 // produce a duplicate. Callers hold s.mu.
 func (s *Session) markSeen(id nostr.ID) bool {
 	if _, ok := s.seen[id]; ok {
 		return false
+	}
+	if len(s.seen) >= seenCap {
+		clear(s.seen)
 	}
 	s.seen[id] = struct{}{}
 	return true
@@ -2467,6 +2588,8 @@ func (s *Session) Load(ctx context.Context) error {
 	if s.client.cfg.Store == nil {
 		return ErrNoStore
 	}
+	s.loadMu.Lock()
+	defer s.loadMu.Unlock()
 	// Once folded, the control/guestbook state is kept current by the ingest
 	// paths (ApplyOpened, Sync, and the publish helpers, which all apply
 	// locally), so a repeat Load is a no-op. This keeps the frequent rail
@@ -2781,13 +2904,17 @@ func lowestVersion(buf map[uint64][]nostr.Event) (uint64, bool) {
 // foldStored reopens and applies every stored wrap for one scope in
 // ascending time order.
 //
-// Control and Guestbook wraps whose decrypted rumor was already persisted by a
-// previous session are folded straight from that cache, skipping the NIP-44
-// open and Schnorr verify that dominate a warm load (PERFORMANCE_TODO P0-B).
-// The cache is a local optimization: it only ever holds rumors that were
-// opened and verified once, and it is written lazily here, so a wrap that
-// arrived live (and was folded in memory) is cached the next time it is folded
-// from the store.
+// Wraps whose decrypted rumor was already persisted by a previous session
+// are folded straight from the store's rumor cache, skipping the NIP-44
+// open that dominates a warm load (PERFORMANCE_TODO P0-B). The cache is a
+// local optimization: it only ever holds rumors that were opened and
+// verified once. Chat wraps are cached per event by applyOpened; this fold
+// batch-caches the other planes' fresh rumors (every 256) as it opens
+// them, so a warm fold after an upgrade migrates them into the store
+// column once and never pays the open again. (An earlier per-scope blob
+// cache held the same rumors in one decoded map; it materialized the
+// whole scope's rumors on every fold, so it was retired in favor of the
+// streamed store column.)
 func (s *Session) foldStored(ctx context.Context, sc planeScope) error {
 	// A sync pass folds every plane it covers, so this runs often. Reading the
 	// scope's ids (one column, no decode) and comparing them with the folded set
@@ -2809,203 +2936,83 @@ func (s *Session) foldStored(ctx context.Context, sc planeScope) error {
 	if !pending {
 		return nil
 	}
-	events, err := s.client.cfg.Store.Query(ctx, s.scope(sc.address), store.Query{})
-	if err != nil {
-		return err
-	}
 	channel := [32]byte{}
 	if sc.hasChannel {
 		channel = sc.channel
 	}
-	cacheable := sc.plane == community.PlaneControl || sc.plane == community.PlaneGuestbook
-	var cache map[string]nostr.Event
-	if cacheable {
-		cache = s.loadOpenedCache(ctx, sc)
+	// Drop the retired per-scope opened-rumor blob for state planes, if an
+	// older build left one behind: its rumors re-open once here and land in
+	// the store column via the batch below.
+	if sc.plane == community.PlaneControl || sc.plane == community.PlaneGuestbook {
+		_ = s.client.cfg.Store.DeleteBlob(ctx, "concord/opened/"+hex.EncodeToString(s.communityID[:])+"/"+sc.address.Hex())
 	}
-	cacheDirty := false
-	for i, wrap := range events {
+	// Stream the scope instead of reading every stored wrap into memory
+	// first: the fold applies one wrap at a time anyway, and the
+	// whole-scope slice was the Load/Sync peak on the Web worker.
+	processed := 0
+	var fresh []store.Rumor
+	flush := func() {
+		if len(fresh) == 0 {
+			return
+		}
+		if err := s.client.cfg.Store.PutRumors(ctx, fresh...); err != nil {
+			s.emitError("store", err)
+		}
+		fresh = fresh[:0]
+	}
+	err = s.streamStoredOpened(ctx, sc, store.Query{}, func(ev store.OpenedEvent) error {
+		wrap := ev.Event
 		// Skip wraps already folded into state, so a repeated Load/Sync does
 		// not pay to decrypt and verify the whole persisted history again.
 		if s.isFolded(wrap.ID) {
-			continue
+			return nil
 		}
 		// Old chat is history: it is read straight from the store by History
 		// and never needs folding, so skip it before the (expensive) decrypt.
 		// Control/Guestbook are always folded, since they carry state (GUI-27).
 		if sc.plane == community.PlaneChat &&
 			wire.Millis(int64(wrap.CreatedAt)*1000) < s.liveSince-backfillSlack {
-			continue
+			return nil
 		}
-		if i%yieldEvery == 0 {
+		processed++
+		if processed%yieldEvery == 0 {
 			yieldToRuntime()
 		}
 		var opened stream.Opened
-		if cacheable {
-			if rumor, ok := cache[wrap.ID.Hex()]; ok {
-				opened = stream.Opened{Wrap: wrap, Rumor: rumor}
-			}
+		if ev.HasRumor {
+			opened = stream.Opened{Wrap: wrap, Rumor: ev.Rumor}
 		}
 		if opened.Rumor.ID == (nostr.ID{}) {
+			var err error
 			opened, err = sc.openStored(wrap)
 			if err != nil {
-				continue
+				return nil
 			}
-			if cacheable {
-				if cache == nil {
-					cache = map[string]nostr.Event{}
+			// Chat rumors are cached per event by applyOpened; batch the
+			// other planes' here (one PutRumors per rumorFlushBatch).
+			if sc.plane != community.PlaneChat {
+				fresh = append(fresh, store.Rumor{
+					Scope: s.scope(sc.address),
+					ID:    wrap.ID,
+					Event: opened.Rumor,
+				})
+				if len(fresh) >= rumorFlushBatch {
+					flush()
 				}
-				cache[wrap.ID.Hex()] = opened.Rumor
-				cacheDirty = true
 			}
 		}
 		if sc.dissolved {
 			s.applyDissolved(opened)
 			s.markFolded(wrap.ID)
-			continue
+			return nil
 		}
-		if err := s.applyOpened(ctx, sc.plane, channel, opened, false); err != nil {
-			return err
-		}
-	}
-	if cacheDirty {
-		s.saveOpenedCache(ctx, sc, cache)
+		return s.applyOpened(ctx, sc.plane, channel, opened, false)
+	})
+	flush()
+	if err != nil {
+		return err
 	}
 	return nil
-}
-
-// openedCacheVersion tags the persisted opened-rumor cache; a mismatch (e.g. a
-// format change) discards it and the wraps are re-opened.
-//
-// Version 2 is a compact binary layout: version byte, uvarint entry count, then
-// per entry a 32-byte wrap id, a uvarint rumor length and the codec-encoded
-// rumor. The version-1 JSON form (one raw JSON message per entry) made the
-// standard library re-validate and reformat every nested rumor on both sides,
-// which showed up as a top allocation site even though the cache is local
-// state. Version-1 blobs are still read.
-const openedCacheVersion = 2
-
-// openedCacheEntry/openedCacheBlob are the legacy (version 1) JSON form, kept
-// so an existing cache survives the upgrade.
-type openedCacheEntry struct {
-	WrapID string          `json:"wrap_id"`
-	Rumor  json.RawMessage `json:"rumor"`
-}
-
-type openedCacheBlob struct {
-	Version int                `json:"version"`
-	Entries []openedCacheEntry `json:"entries"`
-}
-
-// openedCacheKey is the blob key for one scope's persisted, decrypted rumors.
-func openedCacheKey(community [32]byte, address nostr.PubKey) string {
-	return "concord/opened/" + hex.EncodeToString(community[:]) + "/" + address.Hex()
-}
-
-// loadOpenedCache reads a scope's opened-rumor cache, keyed by wrap id hex. A
-// missing or unreadable cache is a cache miss (the wraps are opened normally).
-func (s *Session) loadOpenedCache(ctx context.Context, sc planeScope) map[string]nostr.Event {
-	if s.client.cfg.Store == nil {
-		return nil
-	}
-	raw, ok, err := s.client.cfg.Store.Blob(ctx, openedCacheKey(s.communityID, sc.address))
-	if err != nil || !ok || len(raw) == 0 {
-		return nil
-	}
-	return decodeOpenedCache(raw)
-}
-
-// decodeOpenedCache reads the current binary form, or the legacy JSON form.
-func decodeOpenedCache(raw []byte) map[string]nostr.Event {
-	switch {
-	case raw[0] == openedCacheVersion:
-		return decodeOpenedCacheBinary(raw[1:])
-	case raw[0] == '{':
-		var blob openedCacheBlob
-		if err := json.Unmarshal(raw, &blob); err != nil {
-			return nil
-		}
-		out := make(map[string]nostr.Event, len(blob.Entries))
-		for _, e := range blob.Entries {
-			var rumor nostr.Event
-			if err := json.Unmarshal(e.Rumor, &rumor); err != nil {
-				continue
-			}
-			out[e.WrapID] = rumor
-		}
-		return out
-	default:
-		return nil
-	}
-}
-
-func decodeOpenedCacheBinary(body []byte) map[string]nostr.Event {
-	count, n := binary.Uvarint(body)
-	if n <= 0 {
-		return nil
-	}
-	body = body[n:]
-	out := make(map[string]nostr.Event, count)
-	for i := uint64(0); i < count; i++ {
-		if len(body) < 32 {
-			return nil
-		}
-		var wrapID [32]byte
-		copy(wrapID[:], body[:32])
-		body = body[32:]
-		size, n := binary.Uvarint(body)
-		if n <= 0 {
-			return nil
-		}
-		body = body[n:]
-		if uint64(len(body)) < size {
-			return nil
-		}
-		rumor, err := codec.Decode(body[:size])
-		if err != nil {
-			return nil
-		}
-		body = body[size:]
-		out[hex.EncodeToString(wrapID[:])] = rumor
-	}
-	return out
-}
-
-// encodeOpenedCache writes the version-2 binary form in a stable order.
-func encodeOpenedCache(cache map[string]nostr.Event) []byte {
-	type entry struct {
-		wrapID [32]byte
-		blob   []byte
-	}
-	ids := make([]string, 0, len(cache))
-	for id := range cache {
-		ids = append(ids, id)
-	}
-	sort.Strings(ids)
-	entries := make([]entry, 0, len(ids))
-	for _, id := range ids {
-		var wrapID [32]byte
-		if _, err := hex.Decode(wrapID[:], []byte(id)); err != nil {
-			continue
-		}
-		entries = append(entries, entry{wrapID: wrapID, blob: codec.Encode(cache[id])})
-	}
-	buf := make([]byte, 0, 1+len(entries)*96)
-	buf = append(buf, openedCacheVersion)
-	buf = binary.AppendUvarint(buf, uint64(len(entries)))
-	for _, e := range entries {
-		buf = append(buf, e.wrapID[:]...)
-		buf = binary.AppendUvarint(buf, uint64(len(e.blob)))
-		buf = append(buf, e.blob...)
-	}
-	return buf
-}
-
-// saveOpenedCache persists a scope's wrap→rumor map in a stable order.
-func (s *Session) saveOpenedCache(ctx context.Context, sc planeScope, cache map[string]nostr.Event) {
-	if s.client.cfg.Store == nil || len(cache) == 0 {
-		return
-	}
-	_ = s.client.cfg.Store.PutBlob(ctx, openedCacheKey(s.communityID, sc.address), encodeOpenedCache(cache))
 }
 
 // isFolded reports whether a wrap id has already been folded into state.
@@ -3456,32 +3463,55 @@ func waitRunRetry(ctx context.Context, d time.Duration) bool {
 // liveSinceForScope returns the `since` a live subscription should start from
 // for one plane.
 //
-// Control and Guestbook resume from the persisted differential-sync cursor
-// instead of re-downloading and re-decrypting the whole plane on every open
-// (perf): the cursor is the point the Syncer has completely synced past, so
-// everything at or below it is already stored and needs no backfill. A zero
-// cursor means no complete pass has run yet, so the subscription stays
-// live-only and the initial SyncState owns the full fetch rather than both
-// transports downloading the plane. Chat keeps the session-start floor: its
-// history is read from the store by History, so the live stream only needs
-// recent traffic.
+// Control, Guestbook, and Chat resume from the persisted differential-sync
+// cursor instead of re-downloading and re-decrypting the whole plane on
+// every open (perf): the cursor is the point the Syncer has completely
+// synced past, so everything at or below it is already stored and needs no
+// backfill. A zero cursor means no complete pass has run yet, so the
+// subscription stays live-only (session-start floor) and the initial sync
+// owns the full fetch rather than both transports downloading the plane.
 func (s *Session) liveSinceForScope(ctx context.Context, sc planeScope) nostr.Timestamp {
 	switch sc.plane {
 	case community.PlaneControl, community.PlaneGuestbook:
-		if s.client.cfg.Store != nil {
-			cursor, err := s.client.cfg.Store.Cursor(ctx, s.scope(sc.address))
-			if err == nil && cursor > 0 {
-				overlap := nostr.Timestamp(store.DefaultOverlap / time.Second)
-				if cursor > overlap {
-					return cursor - overlap
-				}
-				return 0
-			}
+		if since, ok := s.cursorSince(ctx, sc); ok {
+			return since
+		}
+		return liveOnlySince(s.liveSince)
+	case community.PlaneChat:
+		// Chat resumes from the sync cursor too when one exists: a channel
+		// sync stores the newest page and advances the cursor, so starting
+		// the live subscription at the session-start floor instead made
+		// every resubscribe (each state change wakes Run) replay the whole
+		// session's chat traffic from the relays — parse churn on the Web
+		// worker for wraps the folded check then drops. The overlap window
+		// covers wraps published while the sync was in flight; anything
+		// older is history the store already serves. Scopes never synced
+		// keep the session-start floor.
+		if since, ok := s.cursorSince(ctx, sc); ok {
+			return since
 		}
 		return liveOnlySince(s.liveSince)
 	default:
 		return liveOnlySince(s.liveSince)
 	}
+}
+
+// cursorSince returns the live-subscription start for a scope with a sync
+// cursor: the cursor minus the sync overlap (full replay when the cursor is
+// inside the overlap). ok is false when no usable cursor exists.
+func (s *Session) cursorSince(ctx context.Context, sc planeScope) (nostr.Timestamp, bool) {
+	if s.client.cfg.Store == nil {
+		return 0, false
+	}
+	cursor, err := s.client.cfg.Store.Cursor(ctx, s.scope(sc.address))
+	if err != nil || cursor == 0 {
+		return 0, false
+	}
+	overlap := nostr.Timestamp(store.DefaultOverlap / time.Second)
+	if cursor > overlap {
+		return cursor - overlap, true
+	}
+	return 0, true
 }
 
 // liveOnlySince is the session-start floor for a live-only subscription: now
@@ -4503,28 +4533,24 @@ func (s *Session) backfillChannelAccess(ctx context.Context, channelID [32]byte,
 		return 0, err
 	}
 	sc := planeScope{access: true, channel: channelID, address: accessKeys.Address, keys: accessKeys.ReadView()}
-	results, err := s.client.cfg.Store.QueryScopes(ctx, []store.ScopeQuery{{
-		Scope: s.scope(sc.address), Query: store.Query{},
-	}})
-	if err != nil || len(results) == 0 {
-		return 0, err
-	}
 	served := map[[32]byte]bool{}
-	for _, ev := range results[0] {
-		opened, err := stream.OpenStoredEvent(ev.Event, accessKeys.ReadView())
-		if err != nil {
-			continue
+	if err := s.forEachOpened(ctx, sc, store.Query{}, func(ev store.OpenedEvent) error {
+		if !ev.HasRumor {
+			return nil
 		}
-		if _, _, err := community.ParseDeliveryRumor(opened.Rumor); err != nil {
-			continue
+		if _, _, err := community.ParseDeliveryRumor(ev.Rumor); err != nil {
+			return nil
 		}
 		var blobs []community.WrappedBlob
-		if json.Unmarshal([]byte(opened.Rumor.Content), &blobs) != nil {
-			continue
+		if json.Unmarshal([]byte(ev.Rumor.Content), &blobs) != nil {
+			return nil
 		}
 		for _, blob := range blobs {
 			served[blob.Locator] = true
 		}
+		return nil
+	}); err != nil {
+		return 0, err
 	}
 
 	keyer, err := s.authorKeyer()
@@ -4603,17 +4629,16 @@ func (s *Session) applyStoredAccessDeliveries(ctx context.Context, scopes []plan
 		if !sc.access {
 			continue
 		}
-		opened, err := s.queryOpened(ctx, sc, store.Query{})
-		if err != nil {
-			continue
-		}
-		for _, ev := range opened {
+		// Best-effort per scope, as before: a store failure skips the scope
+		// and the live subscription still covers new deliveries.
+		_ = s.forEachOpened(ctx, sc, store.Query{}, func(ev store.OpenedEvent) error {
 			if !ev.HasRumor {
-				continue
+				return nil
 			}
 			s.applyAccessDeliveryOpened(ctx, sc.channel, stream.Opened{
 				Wrap: ev.Event, Rumor: ev.Rumor,
 			})
-		}
+			return nil
+		})
 	}
 }

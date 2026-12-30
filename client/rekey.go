@@ -629,27 +629,29 @@ func (s *Session) controlHeads(ctx context.Context) ([]stream.Opened, error) {
 	if err != nil {
 		return nil, err
 	}
-	events, err := s.client.cfg.Store.Query(ctx, s.scope(ctrl.Address), store.Query{})
-	if err != nil {
-		return nil, err
-	}
 	type head struct {
 		opened  stream.Opened
 		version uint64
 	}
 	heads := map[[32]byte]head{}
-	for _, wrap := range events {
-		opened, err := stream.OpenEvent(wrap, ctrl.ReadView())
+	// Streamed: only the per-entity heads are kept, so the read never holds
+	// the whole Control Plane scope at once.
+	sc := planeScope{address: ctrl.Address}
+	if err := s.streamStoredOpened(ctx, sc, store.Query{}, func(ev store.OpenedEvent) error {
+		opened, err := stream.OpenEvent(ev.Event, ctrl.ReadView())
 		if err != nil {
-			continue
+			return nil
 		}
 		edition, _, err := community.VerifyEdition(opened.Rumor)
 		if err != nil {
-			continue
+			return nil
 		}
 		if existing, ok := heads[edition.EID]; !ok || edition.Version > existing.version {
 			heads[edition.EID] = head{opened: opened, version: edition.Version}
 		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	out := make([]stream.Opened, 0, len(heads))
 	for _, h := range heads {

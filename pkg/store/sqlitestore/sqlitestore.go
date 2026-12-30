@@ -870,6 +870,125 @@ func (s *Store) QueryScopes(ctx context.Context, queries []store.ScopeQuery) ([]
 	return out, nil
 }
 
+// openedStreamPageSize bounds how many rows QueryOpenedStream decodes at
+// once. Each page's cursor is closed before its callbacks run, because the
+// store's single database connection must stay free for the writes a fold
+// makes per event (Put/PutRumors) — holding the cursor open across a
+// callback would deadlock against that same connection.
+const openedStreamPageSize = 256
+
+// QueryOpenedStream implements store.OpenedStreamer. It pages through the
+// matches in query order with a (created_at, id) keyset cursor, decoding and
+// delivering one page of opened events at a time so a whole-scope fold on
+// the Web worker never holds every wrap of the scope at once. Rows written
+// behind the cursor during the stream are not delivered; rows ahead of it
+// may be, which matches the read-your-writes expectations of the fold
+// callers (they only rewrite rows they have just delivered).
+func (s *Store) QueryOpenedStream(ctx context.Context, scope store.Scope, q store.Query, fn func(store.OpenedEvent) error) error {
+	if fn == nil {
+		return store.ErrNilStreamCallback
+	}
+	db, err := s.handle()
+	if err != nil {
+		return err
+	}
+	remaining := q.Limit // <= 0 means unbounded
+	var (
+		afterCreated int64
+		afterID      []byte
+		hasAfter     bool
+	)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		pageLimit := openedStreamPageSize
+		if remaining > 0 && remaining < pageLimit {
+			pageLimit = remaining
+		}
+		filter, args := eventFilter(scope, q)
+		if hasAfter {
+			if q.Descending {
+				filter += " AND (created_at < ? OR (created_at = ? AND id < ?))"
+			} else {
+				filter += " AND (created_at > ? OR (created_at = ? AND id > ?))"
+			}
+			args = append(args, afterCreated, afterCreated, afterID)
+		}
+		query := "SELECT id, created_at, event, rumor FROM events WHERE " + filter + orderClause(q) + " LIMIT ?"
+		args = append(args, pageLimit)
+
+		rows, err := db.QueryContext(ctx, query, args...)
+		if err != nil {
+			return fmt.Errorf("sqlitestore: query opened stream: %w", err)
+		}
+		var page []store.OpenedEvent
+		var pageIDs [][]byte
+		var pageCreated []int64
+		for rows.Next() {
+			// RawBytes as in Query: both blobs are decoded immediately and
+			// nothing outlives the row. The id/created_at columns are the
+			// keyset cursor, taken from the row itself rather than the
+			// decoded event.
+			var (
+				id      []byte
+				created int64
+				raw     sql.RawBytes
+				rumor   sql.RawBytes
+			)
+			if err := rows.Scan(&id, &created, &raw, &rumor); err != nil {
+				rows.Close()
+				return fmt.Errorf("sqlitestore: scan opened stream: %w", err)
+			}
+			evt, err := decode(raw)
+			if err != nil {
+				rows.Close()
+				return err
+			}
+			opened := store.OpenedEvent{Event: evt}
+			if len(rumor) > 0 {
+				decoded, err := decode(rumor)
+				if err != nil {
+					rows.Close()
+					return err
+				}
+				opened.Rumor = decoded
+				opened.HasRumor = true
+			}
+			page = append(page, opened)
+			pageIDs = append(pageIDs, append([]byte(nil), id...))
+			pageCreated = append(pageCreated, created)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return fmt.Errorf("sqlitestore: opened stream rows: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("sqlitestore: close opened stream rows: %w", err)
+		}
+		if len(page) == 0 {
+			return nil
+		}
+		for _, opened := range page {
+			if err := fn(opened); err != nil {
+				return err
+			}
+			if remaining > 0 {
+				remaining--
+				if remaining == 0 {
+					return nil
+				}
+			}
+		}
+		if len(page) < pageLimit {
+			return nil
+		}
+		afterCreated = pageCreated[len(pageCreated)-1]
+		afterID = pageIDs[len(pageIDs)-1]
+		hasAfter = true
+	}
+}
+
 // Cursor returns the scope's sync watermark.
 func (s *Store) Cursor(ctx context.Context, scope store.Scope) (nostr.Timestamp, error) {
 	db, err := s.handle()

@@ -106,8 +106,18 @@ func TestWarmupCommunitiesSweepsStateAndChannels(t *testing.T) {
 		t.Fatalf("folded channels = %d, want 1", got)
 	}
 	control := controlScope(t, session)
-	if _, ok, err := freshStore.Blob(ctx, openedCacheKey(session.communityID, control.address)); err != nil || !ok {
-		t.Fatalf("opened cache not written (ok=%v err=%v)", ok, err)
+	rows, err := freshStore.QueryScopes(ctx, []store.ScopeQuery{{Scope: session.scope(control.address), Query: store.Query{}}})
+	if err != nil {
+		t.Fatalf("query warmed rumors: %v", err)
+	}
+	cached := 0
+	for _, row := range rows[0] {
+		if row.HasRumor {
+			cached++
+		}
+	}
+	if cached == 0 {
+		t.Fatal("warmup did not cache any control rumors in the store")
 	}
 
 	// A second client over the same store restores and loads the community

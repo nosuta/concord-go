@@ -9,13 +9,13 @@ import (
 	"github.com/nosuta/nostr"
 )
 
-// TestFoldStoredUsesOpenedCache proves the P0-B optimization: once a state
-// plane's wraps have been folded and cached, a later session folds from the
-// cached, already-decrypted rumors instead of re-opening (and re-verifying) the
-// stored wraps. The store's wraps are corrupted before the cached session loads
+// TestFoldStoredUsesStoredRumors proves the P0-B optimization: once a state
+// plane's wraps have been folded, a later session folds from the rumors
+// cached in the store instead of re-opening (and re-verifying) the stored
+// wraps. The store's wraps are corrupted before the cached session loads
 // — a fold that tried to open them would skip them and yield no channels, so a
-// non-empty fold can only have come from the cache.
-func TestFoldStoredUsesOpenedCache(t *testing.T) {
+// non-empty fold can only have come from the cached rumors.
+func TestFoldStoredUsesStoredRumors(t *testing.T) {
 	pool := newFakePool()
 	mem := store.NewMemStore()
 	t.Cleanup(func() { _ = mem.Close() })
@@ -80,18 +80,29 @@ func TestFoldStoredUsesOpenedCache(t *testing.T) {
 	if wantChannels == 0 {
 		t.Fatal("first fold produced no channels; fixture is wrong")
 	}
-	if _, ok, err := mem.Blob(ctx, openedCacheKey(first.communityID, control.address)); err != nil || !ok {
-		t.Fatalf("opened cache not written (ok=%v err=%v)", ok, err)
+	// The fold must have cached the decrypted rumors in the store column.
+	scope := first.scope(control.address)
+	cachedRows, err := mem.QueryScopes(ctx, []store.ScopeQuery{{Scope: scope, Query: store.Query{}}})
+	if err != nil {
+		t.Fatalf("query cached rumors: %v", err)
 	}
-	// Drop the persisted fold snapshot so this test exercises the opened-rumor
-	// cache specifically; otherwise a Load would restore the snapshot instead.
+	if len(cachedRows[0]) == 0 {
+		t.Fatal("no control rows after first fold")
+	}
+	for _, row := range cachedRows[0] {
+		if !row.HasRumor {
+			t.Fatalf("control wrap %s has no cached rumor after fold", row.Event.ID)
+		}
+	}
+	// Drop the persisted fold snapshot so this test exercises the stored
+	// rumors specifically; otherwise a Load would restore the snapshot instead.
 	if err := mem.DeleteBlob(ctx, foldSnapshotKey(first.account, first.communityID)); err != nil {
 		t.Fatalf("delete fold snapshot: %v", err)
 	}
 
 	// Corrupt every stored control wrap in place: same id (so the key and query
 	// still match), invalid content and signature, so stream.OpenEvent fails.
-	scope := first.scope(control.address)
+	// (MemStore.Put keeps the cached rumor, like a re-put in sqlitestore.)
 	wraps, err := mem.Query(ctx, scope, store.Query{})
 	if err != nil {
 		t.Fatalf("query control wraps: %v", err)
@@ -117,12 +128,21 @@ func TestFoldStoredUsesOpenedCache(t *testing.T) {
 		t.Fatalf("cached fold channels = %d, want %d (cache not used)", got, wantChannels)
 	}
 
-	// Without the cache, the corrupted wraps cannot be opened, so the fold is
-	// empty. This is the control that proves the corruption really defeats the
-	// uncached path. Drop the fold snapshot too: the cached load above
+	// Without the cached rumors, the corrupted wraps cannot be opened, so the
+	// fold is empty. This is the control that proves the corruption really
+	// defeats the uncached path. Deleting and re-putting each wrap drops its
+	// cached rumor. Drop the fold snapshot too: the cached load above
 	// re-persisted it, and a restore would sidestep the corrupted wraps.
-	if err := mem.DeleteBlob(ctx, openedCacheKey(first.communityID, control.address)); err != nil {
-		t.Fatalf("delete cache: %v", err)
+	for _, wrap := range wraps {
+		if err := mem.Delete(ctx, scope, wrap.ID); err != nil {
+			t.Fatalf("delete wrap: %v", err)
+		}
+		broken := wrap
+		broken.Content = "not the real rumor"
+		broken.Sig = [64]byte{}
+		if err := mem.Put(ctx, store.Event{Scope: scope, Event: broken}); err != nil {
+			t.Fatalf("re-put broken wrap: %v", err)
+		}
 	}
 	if err := mem.DeleteBlob(ctx, foldSnapshotKey(first.account, first.communityID)); err != nil {
 		t.Fatalf("delete fold snapshot: %v", err)

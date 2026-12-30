@@ -12,9 +12,8 @@ import (
 
 // TestLiveSinceForScope covers the live-subscription start point that keeps a
 // community open from re-downloading and re-decrypting its whole Control and
-// Guestbook planes: a state plane resumes from the persisted sync cursor, while
-// a plane with no completed sync (and Chat, whose history comes from the store)
-// stays live-only.
+// Guestbook planes: a synced plane (state or Chat) resumes from the persisted
+// sync cursor, while a plane with no completed sync stays live-only.
 func TestLiveSinceForScope(t *testing.T) {
 	pool := newFakePool()
 	mem := store.NewMemStore()
@@ -76,13 +75,17 @@ func TestLiveSinceForScope(t *testing.T) {
 		}
 	}
 
-	// Chat ignores the cursor: its history is read from the store, so the live
-	// subscription only needs recent traffic.
+	// Chat resumes from its cursor when one exists (a channel sync stored
+	// the newest page and advanced it), so resubscribes do not replay the
+	// session's whole chat traffic; without a cursor it stays live-only.
 	chat := planeScope{plane: community.PlaneChat, channel: [32]byte{1}, hasChannel: true, address: nostr.PubKey{9}}
+	if got := session.liveSinceForScope(ctx, chat); got != wantLiveOnly {
+		t.Fatalf("chat with no cursor = %d, want live-only %d", got, wantLiveOnly)
+	}
 	if err := mem.SetCursor(ctx, session.scope(chat.address), cursor); err != nil {
 		t.Fatalf("set chat cursor: %v", err)
 	}
-	if got := session.liveSinceForScope(ctx, chat); got != wantLiveOnly {
-		t.Fatalf("chat since = %d, want live-only %d", got, wantLiveOnly)
+	if got := session.liveSinceForScope(ctx, chat); got != cursor-overlap {
+		t.Fatalf("chat since = %d, want cursor-overlap %d", got, cursor-overlap)
 	}
 }

@@ -29,6 +29,7 @@ func Run(t *testing.T, factory Factory) {
 	t.Run("IDs", func(t *testing.T) { testIDs(t, factory) })
 	t.Run("PutRumors", func(t *testing.T) { testPutRumors(t, factory) })
 	t.Run("QueryScopes", func(t *testing.T) { testQueryScopes(t, factory) })
+	t.Run("QueryOpenedStream", func(t *testing.T) { testQueryOpenedStream(t, factory) })
 	t.Run("GetDelete", func(t *testing.T) { testGetDelete(t, factory) })
 	t.Run("CursorMonotonic", func(t *testing.T) { testCursor(t, factory) })
 	t.Run("Blobs", func(t *testing.T) { testBlobs(t, factory) })
@@ -324,6 +325,109 @@ func testQueryScopes(t *testing.T, factory Factory) {
 		if len(want) != len(got[i]) {
 			t.Fatalf("partition %d has %d rows, per-scope Query has %d", i, len(got[i]), len(want))
 		}
+	}
+}
+
+// testQueryOpenedStream covers the streaming opened read: delivery follows
+// the query's order and limit exactly like QueryScopes, cached rumors ride
+// along, a callback error stops the stream, and the callback may write back
+// to the store (a fold caches the rumors it opens) without deadlocking on a
+// lock or an open cursor.
+func testQueryOpenedStream(t *testing.T, factory Factory) {
+	s, ctx := newStore(t, factory)
+	streamer, ok := s.(store.OpenedStreamer)
+	if !ok {
+		t.Fatalf("store %T does not implement store.OpenedStreamer", s)
+	}
+	scope := scopeA()
+	events := []nostr.Event{
+		event(t, 10, 1, 1000, "old"),
+		event(t, 10, 1, 2000, "mid-a"),
+		event(t, 11, 1, 2000, "mid-b"),
+		event(t, 10, 1, 3000, "new"),
+	}
+	for _, evt := range events {
+		if err := s.Put(ctx, store.Event{Scope: scope, Event: evt}); err != nil {
+			t.Fatalf("put: %v", err)
+		}
+	}
+	rumor := event(t, 1, 7, 3000, "rumor")
+	if err := s.PutRumors(ctx, store.Rumor{Scope: scope, ID: events[3].ID, Event: rumor}); err != nil {
+		t.Fatalf("put rumor: %v", err)
+	}
+
+	collect := func(q store.Query) []store.OpenedEvent {
+		var got []store.OpenedEvent
+		err := streamer.QueryOpenedStream(ctx, scope, q, func(ev store.OpenedEvent) error {
+			got = append(got, ev)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("stream %v: %v", q, err)
+		}
+		return got
+	}
+
+	asc := collect(store.Query{})
+	if got := contents(asc); len(got) != 4 || got[0] != "old" || got[1] != "mid-a" && got[1] != "mid-b" || got[3] != "new" {
+		t.Fatalf("asc stream = %v, want old, mid-*, new", got)
+	}
+	// The full order must match QueryScopes exactly, tie-break included.
+	want, err := s.QueryScopes(ctx, []store.ScopeQuery{{Scope: scope, Query: store.Query{}}})
+	if err != nil {
+		t.Fatalf("query scopes: %v", err)
+	}
+	for i := range want[0] {
+		if asc[i].Event.ID != want[0][i].Event.ID {
+			t.Fatalf("stream order diverges from QueryScopes at %d", i)
+		}
+	}
+	if !asc[3].HasRumor || asc[3].Rumor.Content != "rumor" {
+		t.Fatalf("cached rumor did not ride along: %#v", asc[3])
+	}
+	if asc[0].HasRumor {
+		t.Fatalf("uncached row reported a rumor: %#v", asc[0])
+	}
+
+	desc := collect(store.Query{Descending: true, Limit: 2})
+	if len(desc) != 2 || desc[0].Event.Content != "new" || desc[1].Event.CreatedAt != 2000 {
+		t.Fatalf("desc limit 2 stream = %v, want new then a mid", contents(desc))
+	}
+
+	// A callback error stops the stream and is returned as-is.
+	stop := errors.New("stop")
+	calls := 0
+	err = streamer.QueryOpenedStream(ctx, scope, store.Query{}, func(store.OpenedEvent) error {
+		calls++
+		return stop
+	})
+	if !errors.Is(err, stop) || calls != 1 {
+		t.Fatalf("callback error = %v after %d calls, want stop after 1", err, calls)
+	}
+
+	// A nil callback is rejected, not a panic.
+	if err := streamer.QueryOpenedStream(ctx, scope, store.Query{}, nil); !errors.Is(err, store.ErrNilStreamCallback) {
+		t.Fatalf("nil callback = %v, want ErrNilStreamCallback", err)
+	}
+
+	// The callback may write back to the store mid-stream: a fold caches the
+	// rumors it opens while the stream is running.
+	fresh := event(t, 1, 9, 1000, "fresh")
+	calls = 0
+	err = streamer.QueryOpenedStream(ctx, scope, store.Query{}, func(ev store.OpenedEvent) error {
+		calls++
+		if calls == 1 {
+			if err := s.PutRumors(ctx, store.Rumor{Scope: scope, ID: ev.Event.ID, Event: fresh}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("stream with in-callback PutRumors: %v", err)
+	}
+	if got := queryOpened(t, s, ctx, scope, store.Query{}); !got[0].HasRumor || got[0].Rumor.Content != "fresh" {
+		t.Fatalf("in-callback PutRumors = %#v, want the cached rumor on the first row", got[0])
 	}
 }
 

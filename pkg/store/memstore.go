@@ -218,6 +218,54 @@ func (m *MemStore) QueryScopes(ctx context.Context, queries []ScopeQuery) ([][]O
 	return out, nil
 }
 
+// QueryOpenedStream delivers each matching opened event in query order, one
+// at a time. It implements [OpenedStreamer]. The matching set is snapshotted
+// under the read lock and the callback runs after the lock is released, so
+// the callback may write back to the store.
+func (m *MemStore) QueryOpenedStream(ctx context.Context, scope Scope, q Query, fn func(OpenedEvent) error) error {
+	if fn == nil {
+		return ErrNilStreamCallback
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.mu.RLock()
+	if m.closed {
+		m.mu.RUnlock()
+		return ErrClosed
+	}
+	events := make([]nostr.Event, 0, len(m.events[scope]))
+	for _, evt := range m.events[scope] {
+		if q.Match(evt) {
+			events = append(events, evt)
+		}
+	}
+	sortEvents(events, q.Descending)
+	if q.Limit > 0 && len(events) > q.Limit {
+		events = events[:q.Limit]
+	}
+	rumors := make(map[nostr.ID]nostr.Event, len(m.rumors[scope]))
+	for id, rumor := range m.rumors[scope] {
+		rumors[id] = rumor
+	}
+	m.mu.RUnlock()
+
+	for _, evt := range events {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		opened := OpenedEvent{Event: evt}
+		if rumor, ok := rumors[eventID(evt)]; ok {
+			opened.Rumor = rumor
+			opened.HasRumor = true
+		}
+		if err := fn(opened); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // Cursor returns the sync watermark for a scope.
 func (m *MemStore) Cursor(ctx context.Context, scope Scope) (nostr.Timestamp, error) {
 	if err := ctx.Err(); err != nil {

@@ -138,7 +138,7 @@ func DecodeWritersLedger(content []byte, channelID [32]byte) (WritersLedger, err
 			return WritersLedger{}, ErrWritersLedger
 		}
 		lastEpoch = epoch
-		writer, err := parseHex32EitherCase(string(row[1]))
+		writer, err := hex32Raw(row[1])
 		if err != nil {
 			return WritersLedger{}, ErrWritersLedger
 		}
@@ -149,7 +149,7 @@ func DecodeWritersLedger(content []byte, channelID [32]byte) (WritersLedger, err
 		}
 		w := RetiredWriter{Epoch: epoch, Writer: writer, From: from, To: to}
 		if len(row) == 5 {
-			cert, err := parseHex32EitherCase(string(row[4]))
+			cert, err := hex32Raw(row[4])
 			if err != nil {
 				return WritersLedger{}, ErrWritersLedger
 			}
@@ -321,6 +321,19 @@ func jsonUint64(raw json.RawMessage) (uint64, bool) {
 func hex32Field(fields map[string]json.RawMessage, key string) ([32]byte, error) {
 	s, ok := stringField(fields, key)
 	if !ok {
+		return [32]byte{}, ErrWritersLedger
+	}
+	return parseHex32EitherCase(s)
+}
+
+// hex32Raw parses a hex value carried as a bare JSON value (a retired-row
+// field), as opposed to a named object field read through stringField. The
+// RawMessage still carries its JSON quotes, so it must be unmarshalled to a
+// string first; feeding the quoted text to the hex parser rejected every
+// retired row.
+func hex32Raw(raw json.RawMessage) ([32]byte, error) {
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
 		return [32]byte{}, ErrWritersLedger
 	}
 	return parseHex32EitherCase(s)

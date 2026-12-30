@@ -48,6 +48,47 @@ func TestWritersLedgerContent(t *testing.T) {
 	}
 }
 
+// A retired row's hex fields are bare JSON strings; decoding must unquote
+// them before parsing (feeding the quoted RawMessage to the hex parser
+// rejected every ledger carrying a retired row).
+func TestWritersLedgerRetiredRows(t *testing.T) {
+	channelID := [32]byte{0x02}
+	live, retired, certifier, minter := [32]byte{0x0a}, [32]byte{0x09}, [32]byte{0x0c}, [32]byte{0x0b}
+	l := WritersLedger{
+		Channel: channelID,
+		Ledger: []LedgerEntry{
+			{Kind: "writer", At: 1722500000000, Epoch: 1, Writer: live, By: minter, Certifier: certPtr(certifier)},
+		},
+		Retired: []RetiredWriter{
+			{Epoch: 2, Writer: retired, From: 1722400000000, To: 1722450000000, Certifier: certPtr(certifier)},
+		},
+	}
+	content, err := EncodeWritersLedger(l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := DecodeWritersLedger(content, channelID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Retired) != 1 {
+		t.Fatalf("retired = %+v", got.Retired)
+	}
+	r := got.Retired[0]
+	if r.Epoch != 2 || r.Writer != retired || r.From != 1722400000000 || r.To != 1722450000000 ||
+		r.Certifier == nil || *r.Certifier != certifier {
+		t.Fatalf("retired row = %+v", r)
+	}
+	if w := got.ActiveWriter(1722425000000); w == nil || w.Epoch != 2 || w.Writer != retired {
+		t.Errorf("active writer inside retired window = %+v", w)
+	}
+	// A retired row whose writer is not valid hex is malformed.
+	bad := bytes.Replace(content, []byte(hex.EncodeToString(retired[:])), []byte("zz"), 1)
+	if _, err := DecodeWritersLedger(bad, channelID); err == nil {
+		t.Error("retired row with invalid hex writer accepted")
+	}
+}
+
 func TestWriterCertificate(t *testing.T) {
 	cid, chID := [32]byte{0x99}, [32]byte{0x02}
 	certifier := nostr.SecretKey{0x0c}
